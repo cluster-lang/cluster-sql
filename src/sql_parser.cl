@@ -36,7 +36,7 @@ model WhereCond:
     joiner: string := "AND"  // AND / OR linking from previous condition
 
 model SqlQuery:
-    stmt: string := "SELECT"   // SELECT, CREATE, CTAS, DROP, ALTER_ADD, COPY, EXPLAIN, INSERT, UPDATE, DELETE, SHOW, DESCRIBE
+    stmt: string := "SELECT"   // SELECT, CREATE, CTAS, DROP, CREATE_DB, DROP_DB, USE_DB, SHOW_DBS, ALTER_ADD, COPY, EXPLAIN, INSERT, UPDATE, DELETE, SHOW, DESCRIBE
     distinct: int := 0
     select_items: vector[SelectItem]
     from_src: string := ""
@@ -313,7 +313,19 @@ fn sql_parse(sql: string) -> SqlQuery:
 
     mut pos := 0
     if sql_tok_kw(toks[(0)], "SHOW") == 1:
+        if nt >= 2 and sql_tok_kw(toks[(1)], "DATABASES") == 1:
+            q.stmt = "SHOW_DBS"
+            return q
         q.stmt = "SHOW"
+        return q
+
+    if sql_tok_kw(toks[(0)], "USE") == 1:
+        q.stmt = "USE_DB"
+        if nt < 2:
+            q.ok = 0
+            q.error = "Expected database name after USE"
+            return q
+        q.table_name = toks[(1)].text
         return q
 
     if sql_tok_kw(toks[(0)], "DESCRIBE") == 1 or sql_tok_kw(toks[(0)], "DESC") == 1:
@@ -385,6 +397,18 @@ fn sql_parse(sql: string) -> SqlQuery:
     if sql_tok_kw(toks[(0)], "DROP") == 1:
         q.stmt = "DROP"
         pos = 1
+        if pos < nt and (sql_tok_kw(toks[(pos)], "DATABASE") == 1 or sql_tok_kw(toks[(pos)], "SCHEMA") == 1):
+            q.stmt = "DROP_DB"
+            pos = pos + 1
+            if pos + 1 < nt and sql_tok_kw(toks[(pos)], "IF") == 1 and sql_tok_kw(toks[(pos + 1)], "EXISTS") == 1:
+                q.if_exists = 1
+                pos = pos + 2
+            if pos >= nt:
+                q.ok = 0
+                q.error = "Expected database name after DROP DATABASE"
+                return q
+            q.table_name = toks[(pos)].text
+            return q
         if pos < nt and sql_tok_kw(toks[(pos)], "TABLE") == 1: pos = pos + 1
         if pos + 1 < nt and sql_tok_kw(toks[(pos)], "IF") == 1 and sql_tok_kw(toks[(pos + 1)], "EXISTS") == 1:
             q.if_exists = 1
@@ -399,6 +423,18 @@ fn sql_parse(sql: string) -> SqlQuery:
     if sql_tok_kw(toks[(0)], "CREATE") == 1:
         q.stmt = "CREATE"
         pos = 1
+        if pos < nt and (sql_tok_kw(toks[(pos)], "DATABASE") == 1 or sql_tok_kw(toks[(pos)], "SCHEMA") == 1):
+            q.stmt = "CREATE_DB"
+            pos = pos + 1
+            if pos + 2 < nt and sql_tok_kw(toks[(pos)], "IF") == 1 and sql_tok_kw(toks[(pos + 1)], "NOT") == 1 and sql_tok_kw(toks[(pos + 2)], "EXISTS") == 1:
+                q.if_exists = 1
+                pos = pos + 3
+            if pos >= nt:
+                q.ok = 0
+                q.error = "Expected database name after CREATE DATABASE"
+                return q
+            q.table_name = toks[(pos)].text
+            return q
         if pos < nt and sql_tok_kw(toks[(pos)], "TABLE") == 1: pos = pos + 1
         if pos >= nt:
             q.ok = 0

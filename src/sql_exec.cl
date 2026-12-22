@@ -263,9 +263,54 @@ fn sql_eval_item(it: SelectItem, cols: vector[string], row: vector[string]) -> s
         return row[(ci)]
     return ""
 
+extern fn remove(path: ptr) -> int
+
+fn sql_norm_db_path(name: string) -> string:
+    if sql_ends_with_ci(name, ".cdb") == 1:
+        return name
+    return name + ".cdb"
+
 fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
     if q.ok == 0:
         return ExecResult(ok=0, error=q.error, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+    if q.stmt == "SHOW_DBS":
+        entries := fs_list_dir(".")
+        drows := vector[vector[string]]()
+        mut i := 0
+        while i < list_size(entries):
+            nm := entries[(i)]
+            if sql_ends_with_ci(nm, ".cdb") == 1:
+                names := vector[string]()
+                tables := vector[TableData]()
+                sql_cdb_load_all(nm, names, tables)
+                list_push(drows, [nm, to_text(list_size(names))])
+            i = i + 1
+        return ExecResult(ok=1, table=TableData(cols=["database", "tables"], rows=drows))
+
+    if q.stmt == "CREATE_DB":
+        p := sql_norm_db_path(q.table_name)
+        if file_exists(p) == 1:
+            if q.if_exists == 1:
+                return ExecResult(ok=1, message="Database already exists: " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+            return ExecResult(ok=0, error="Database already exists: " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        sql_cdb_save_all(p, vector[string](), vector[TableData]())
+        return ExecResult(ok=1, message="Created & selected database " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+    if q.stmt == "USE_DB":
+        p := sql_norm_db_path(q.table_name)
+        if file_exists(p) == 0:
+            return ExecResult(ok=0, error="Database not found: " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        return ExecResult(ok=1, message="Switched to database " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+    if q.stmt == "DROP_DB":
+        p := sql_norm_db_path(q.table_name)
+        if file_exists(p) == 0:
+            if q.if_exists == 1:
+                return ExecResult(ok=1, message="Database did not exist: " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+            return ExecResult(ok=0, error="Database not found: " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        remove(str_cstr(p))
+        return ExecResult(ok=1, message="Dropped database " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
     if q.stmt == "SHOW":
         if db_path == "" or file_exists(db_path) == 0:

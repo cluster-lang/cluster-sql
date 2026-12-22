@@ -24,7 +24,7 @@ fn print_usage():
     put "  -h, --help               Show help"
     put "  -V, --version            Show version"
 
-fn run_one_sql(sql: string, db_path: string, format: string, out_path: string, quiet: int) -> int:
+fn run_one_sql(sql: string, &db_path: string, format: string, out_path: string, quiet: int) -> int:
     t0 := sys_mono_ms()
     q := sql_parse(sql)
     if q.stmt == "COPY":
@@ -48,6 +48,11 @@ fn run_one_sql(sql: string, db_path: string, format: string, out_path: string, q
     if res.ok == 0:
         put "SQL Error: " + res.error
         return 1
+    if q.stmt == "CREATE_DB" or q.stmt == "USE_DB":
+        db_path = sql_norm_db_path(q.table_name)
+    elif q.stmt == "DROP_DB":
+        if db_path == sql_norm_db_path(q.table_name):
+            db_path = ""
     dt := sys_mono_ms() - t0
     if res.message != "":
         if quiet == 0:
@@ -64,7 +69,7 @@ fn run_one_sql(sql: string, db_path: string, format: string, out_path: string, q
             put "(" + to_text(list_size(res.table.rows)) + " rows, " + to_text(dt) + " ms)"
     return 0
 
-fn run_multi_sql(sql_text: string, db_path: string, format: string, out_path: string, quiet: int) -> int:
+fn run_multi_sql(sql_text: string, &db_path: string, format: string, out_path: string, quiet: int) -> int:
     stmts := sql_split_statements(sql_text)
     mut i := 0
     while i < list_size(stmts):
@@ -77,7 +82,8 @@ fn run_multi_sql(sql_text: string, db_path: string, format: string, out_path: st
 fn repl_prompt():
     sys_posix_write(1, str_cstr("cl-sql> "), 8)
 
-fn run_repl(db_path: string, initial_format: string):
+fn run_repl(initial_db: string, initial_format: string):
+    mut db_path := initial_db
     mut format := initial_format
     put "cluster-sql 1.2.0 REPL (type '.help' for commands, '.quit' to exit)"
     while 1 == 1:

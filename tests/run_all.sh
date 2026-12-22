@@ -64,4 +64,10 @@ grep -q '"city":"Delhi"' "$TMP/export.json"
 "$BIN" "EXPLAIN SELECT * FROM $ROOT/examples/orders.csv WHERE status = 'paid' LIMIT 2" -f csv -q | grep -q "where_predicates,1"
 printf ".help\n.quit\n" | "$BIN" | grep -q "cl-sql> "
 
+echo "9) Test CREATE DATABASE, USE, SHOW DATABASES, DROP DATABASE in REPL"
+(cd "$TMP" && printf "CREATE DATABASE shop;\nCREATE TABLE items (id INT, name TEXT);\nINSERT INTO items VALUES (1, 'Keyboard');\nSELECT id, name FROM items;\n" | "$BIN" | grep -q "Keyboard")
+(cd "$TMP" && "$BIN" "USE shop; SELECT name FROM items" -f csv -q | grep -q "Keyboard")
+(cd "$TMP" && "$BIN" "SHOW DATABASES" -f csv -q | grep -q "shop.cdb,1")
+(cd "$TMP" && "$BIN" "DROP DATABASE shop" -q && test ! -f "$TMP/shop.cdb")
+
 echo "ALL CLUSTER-SQL TESTS PASSED!"
