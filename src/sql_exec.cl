@@ -270,9 +270,44 @@ fn sql_norm_db_path(name: string) -> string:
         return name
     return name + ".cdb"
 
-fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
+fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
     if q.ok == 0:
         return ExecResult(ok=0, error=q.error, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+    if q.stmt == "ENCRYPT_DB":
+        if db_path == "" or file_exists(db_path) == 0:
+            return ExecResult(ok=0, error="No active database to encrypt (use --db or USE <db>)", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        names := vector[string]()
+        tables := vector[TableData]()
+        mut err := ""
+        sql_cdb_load_all_sec(db_path, db_pass, names, tables, err)
+        if err != "":
+            return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        sql_cdb_save_all_sec(db_path, q.table_name, names, tables)
+        return ExecResult(ok=1, message="Encrypted database " + db_path + " (ChaCha20-Poly1305 AEAD)", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+    if q.stmt == "UNLOCK_DB":
+        if db_path == "" or file_exists(db_path) == 0:
+            return ExecResult(ok=0, error="No active database to unlock (use --db or USE <db>)", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        names := vector[string]()
+        tables := vector[TableData]()
+        mut err := ""
+        sql_cdb_load_all_sec(db_path, q.table_name, names, tables, err)
+        if err != "":
+            return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        return ExecResult(ok=1, message="Unlocked database " + db_path, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+    if q.stmt == "DECRYPT_DB":
+        if db_path == "" or file_exists(db_path) == 0:
+            return ExecResult(ok=0, error="No active database to decrypt", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        names := vector[string]()
+        tables := vector[TableData]()
+        mut err := ""
+        sql_cdb_load_all_sec(db_path, q.table_name, names, tables, err)
+        if err != "":
+            return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        sql_cdb_save_all_sec(db_path, "", names, tables)
+        return ExecResult(ok=1, message="Decrypted database " + db_path + " to plaintext .cdb", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
     if q.stmt == "SHOW_DBS":
         entries := fs_list_dir(".")
@@ -281,10 +316,13 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
         while i < list_size(entries):
             nm := entries[(i)]
             if sql_ends_with_ci(nm, ".cdb") == 1:
-                names := vector[string]()
-                tables := vector[TableData]()
-                sql_cdb_load_all(nm, names, tables)
-                list_push(drows, [nm, to_text(list_size(names))])
+                if sql_cdb_is_encrypted(nm) == 1:
+                    list_push(drows, [nm, "LOCKED (AEAD)"])
+                else:
+                    names := vector[string]()
+                    tables := vector[TableData]()
+                    sql_cdb_load_all(nm, names, tables)
+                    list_push(drows, [nm, to_text(list_size(names))])
             i = i + 1
         return ExecResult(ok=1, table=TableData(cols=["database", "tables"], rows=drows))
 
@@ -294,7 +332,7 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
             if q.if_exists == 1:
                 return ExecResult(ok=1, message="Database already exists: " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
             return ExecResult(ok=0, error="Database already exists: " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
-        sql_cdb_save_all(p, vector[string](), vector[TableData]())
+        sql_cdb_save_all_sec(p, db_pass, vector[string](), vector[TableData]())
         return ExecResult(ok=1, message="Created & selected database " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
     if q.stmt == "USE_DB":
@@ -317,7 +355,10 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
             return ExecResult(ok=1, table=TableData(cols=["table_name", "rows"], rows=vector[vector[string]]()))
         names := vector[string]()
         tables := vector[TableData]()
-        sql_cdb_load_all(db_path, names, tables)
+        mut err := ""
+        sql_cdb_load_all_sec(db_path, db_pass, names, tables, err)
+        if err != "":
+            return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         out_rows := vector[vector[string]]()
         mut i := 0
         while i < list_size(names):
@@ -327,7 +368,7 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
 
     if q.stmt == "DESCRIBE":
         mut err := ""
-        tbl := sql_load_source(q.from_src, db_path, err)
+        tbl := sql_load_source_sec(q.from_src, db_path, db_pass, err)
         if err != "":
             return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         drows := vector[vector[string]]()
@@ -378,7 +419,9 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
             return ExecResult(ok=0, error="ALTER TABLE requires --db <file.cdb>", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         names := vector[string]()
         tables := vector[TableData]()
-        sql_cdb_load_all(db_path, names, tables)
+        mut err := ""
+        sql_cdb_load_all_sec(db_path, db_pass, names, tables, err)
+        if err != "": return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         target := sql_str_lower(q.table_name)
         mut tidx := -1
         mut i := 0
@@ -395,19 +438,21 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
         while ri < list_size(tables[(tidx)].rows):
             list_push(tables[(tidx)].rows[(ri)], "")
             ri = ri + 1
-        sql_cdb_save_all(db_path, names, tables)
+        sql_cdb_save_all_sec(db_path, db_pass, names, tables)
         return ExecResult(ok=1, message="Added column " + new_col + " to " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
     if q.stmt == "CTAS":
         if db_path == "":
             return ExecResult(ok=0, error="CREATE TABLE ... AS SELECT requires --db <file.cdb>", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         sub_q := sql_parse(q.union_sql)
-        sub_res := sql_execute(sub_q, db_path)
+        sub_res := sql_execute_sec(sub_q, db_path, db_pass)
         if sub_res.ok == 0:
             return sub_res
         names := vector[string]()
         tables := vector[TableData]()
-        sql_cdb_load_all(db_path, names, tables)
+        mut err := ""
+        sql_cdb_load_all_sec(db_path, db_pass, names, tables, err)
+        if err != "": return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         target := sql_str_lower(q.table_name)
         mut tidx := -1
         mut i := 0
@@ -421,7 +466,7 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
         else:
             list_push(names, q.table_name)
             list_push(tables, sub_res.table)
-        sql_cdb_save_all(db_path, names, tables)
+        sql_cdb_save_all_sec(db_path, db_pass, names, tables)
         cnt := list_size(sub_res.table.rows)
         return ExecResult(ok=1, affected=cnt, message="Created table " + q.table_name + " (" + to_text(cnt) + " rows)", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
@@ -430,7 +475,9 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
             return ExecResult(ok=0, error="DROP TABLE requires --db <file.cdb>", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         names := vector[string]()
         tables := vector[TableData]()
-        sql_cdb_load_all(db_path, names, tables)
+        mut err := ""
+        sql_cdb_load_all_sec(db_path, db_pass, names, tables, err)
+        if err != "": return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         target := sql_str_lower(q.table_name)
         new_names := vector[string]()
         new_tables := vector[TableData]()
@@ -447,7 +494,7 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
             if q.if_exists == 1:
                 return ExecResult(ok=1, message="Table did not exist: " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
             return ExecResult(ok=0, error="Table not found: " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
-        sql_cdb_save_all(db_path, new_names, new_tables)
+        sql_cdb_save_all_sec(db_path, db_pass, new_names, new_tables)
         return ExecResult(ok=1, message="Dropped table " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
     if q.stmt == "CREATE" or q.stmt == "INSERT" or q.stmt == "UPDATE" or q.stmt == "DELETE":
@@ -455,7 +502,9 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
             return ExecResult(ok=0, error="DDL/DML requires --db <file.cdb>", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         names := vector[string]()
         tables := vector[TableData]()
-        sql_cdb_load_all(db_path, names, tables)
+        mut err := ""
+        sql_cdb_load_all_sec(db_path, db_pass, names, tables, err)
+        if err != "": return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         target := sql_str_lower(q.table_name)
         mut tidx := -1
         mut i := 0
@@ -470,7 +519,7 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
                 return ExecResult(ok=0, error="Table already exists: " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
             list_push(names, q.table_name)
             list_push(tables, TableData(cols=q.col_defs, rows=vector[vector[string]]()))
-            sql_cdb_save_all(db_path, names, tables)
+            sql_cdb_save_all_sec(db_path, db_pass, names, tables)
             return ExecResult(ok=1, message="Created table " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
         if tidx < 0:
@@ -496,7 +545,7 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
                     row[(k)] = q.insert_vals[(k)]
                     k = k + 1
             list_push(tables[(tidx)].rows, row)
-            sql_cdb_save_all(db_path, names, tables)
+            sql_cdb_save_all_sec(db_path, db_pass, names, tables)
             return ExecResult(ok=1, affected=1, message="Inserted 1 row", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
         if q.stmt == "UPDATE":
@@ -513,7 +562,7 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
                         si = si + 1
                     upd = upd + 1
                 ri = ri + 1
-            sql_cdb_save_all(db_path, names, tables)
+            sql_cdb_save_all_sec(db_path, db_pass, names, tables)
             return ExecResult(ok=1, affected=upd, message="Updated " + to_text(upd) + " row(s)", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
         if q.stmt == "DELETE":
@@ -528,12 +577,12 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
                     list_push(kept, tbl.rows[(ri)])
                 ri = ri + 1
             tables[(tidx)].rows = kept
-            sql_cdb_save_all(db_path, names, tables)
+            sql_cdb_save_all_sec(db_path, db_pass, names, tables)
             return ExecResult(ok=1, affected=del, message="Deleted " + to_text(del) + " row(s)", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
     // SELECT
     mut err := ""
-    mut src_tbl := sql_load_source(q.from_src, db_path, err)
+    mut src_tbl := sql_load_source_sec(q.from_src, db_path, db_pass, err)
     if err != "":
         return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
@@ -545,7 +594,7 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
             ci = ci + 1
 
     if q.join_src != "":
-        mut jtbl := sql_load_source(q.join_src, db_path, err)
+        mut jtbl := sql_load_source_sec(q.join_src, db_path, db_pass, err)
         if err != "":
             return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         if q.join_alias != "":
@@ -743,7 +792,7 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
     // UNION / UNION ALL
     if q.union_mode != "" and q.union_sql != "":
         uq := sql_parse(q.union_sql)
-        ures := sql_execute(uq, db_path)
+        ures := sql_execute_sec(uq, db_path, db_pass)
         if ures.ok == 0:
             return ures
         mut ui := 0
@@ -819,3 +868,6 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
 
     n_all := list_size(out_rows)
     return ExecResult(ok=1, table=TableData(cols=out_cols, rows=out_rows), affected=n_all)
+
+fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
+    return sql_execute_sec(q, db_path, "")

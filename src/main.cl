@@ -16,6 +16,7 @@ fn print_usage():
     put ""
     put "OPTIONS:"
     put "  -d, --db <file.cdb>      Persistent single-file .cdb database"
+    put "  -p, --password <secret>  Password for encrypted .cdb database (ChaCha20-Poly1305)"
     put "  -f, --format <fmt>       table | csv | tsv | json | jsonl | md (default: table)"
     put "  -s, --script <file.sql>  Execute multi-statement .sql script file"
     put "  -o, --output <path>      Write output to file instead of stdout"
@@ -24,12 +25,12 @@ fn print_usage():
     put "  -h, --help               Show help"
     put "  -V, --version            Show version"
 
-fn run_one_sql(sql: string, &db_path: string, format: string, out_path: string, quiet: int) -> int:
+fn run_one_sql(sql: string, &db_path: string, &db_pass: string, format: string, out_path: string, quiet: int) -> int:
     t0 := sys_mono_ms()
     q := sql_parse(sql)
     if q.stmt == "COPY":
         sub_q := sql_parse(q.union_sql)
-        sub_res := sql_execute(sub_q, db_path)
+        sub_res := sql_execute_sec(sub_q, db_path, db_pass)
         if sub_res.ok == 0:
             put "SQL Error: " + sub_res.error
             return 1
@@ -44,7 +45,7 @@ fn run_one_sql(sql: string, &db_path: string, format: string, out_path: string, 
         if quiet == 0:
             put "[OK] Exported " + to_text(list_size(sub_res.table.rows)) + " row(s) -> " + q.from_src + " (" + to_text(dt) + " ms)"
         return 0
-    res := sql_execute(q, db_path)
+    res := sql_execute_sec(q, db_path, db_pass)
     if res.ok == 0:
         put "SQL Error: " + res.error
         return 1
@@ -53,6 +54,10 @@ fn run_one_sql(sql: string, &db_path: string, format: string, out_path: string, 
     elif q.stmt == "DROP_DB":
         if db_path == sql_norm_db_path(q.table_name):
             db_path = ""
+    elif q.stmt == "ENCRYPT_DB" or q.stmt == "UNLOCK_DB":
+        db_pass = q.table_name
+    elif q.stmt == "DECRYPT_DB":
+        db_pass = ""
     dt := sys_mono_ms() - t0
     if res.message != "":
         if quiet == 0:
@@ -69,11 +74,11 @@ fn run_one_sql(sql: string, &db_path: string, format: string, out_path: string, 
             put "(" + to_text(list_size(res.table.rows)) + " rows, " + to_text(dt) + " ms)"
     return 0
 
-fn run_multi_sql(sql_text: string, &db_path: string, format: string, out_path: string, quiet: int) -> int:
+fn run_multi_sql(sql_text: string, &db_path: string, &db_pass: string, format: string, out_path: string, quiet: int) -> int:
     stmts := sql_split_statements(sql_text)
     mut i := 0
     while i < list_size(stmts):
-        rc := run_one_sql(stmts[(i)], db_path, format, out_path, quiet)
+        rc := run_one_sql(stmts[(i)], db_path, db_pass, format, out_path, quiet)
         if rc != 0:
             return rc
         i = i + 1
@@ -82,10 +87,11 @@ fn run_multi_sql(sql_text: string, &db_path: string, format: string, out_path: s
 fn repl_prompt():
     sys_posix_write(1, str_cstr("cl-sql> "), 8)
 
-fn run_repl(initial_db: string, initial_format: string):
+fn run_repl(initial_db: string, initial_pass: string, initial_format: string):
     mut db_path := initial_db
+    mut db_pass := initial_pass
     mut format := initial_format
-    put "cluster-sql 1.2.0 REPL (type '.help' for commands, '.quit' to exit)"
+    put "cluster-sql 1.3.0 REPL (type '.help' for commands, '.quit' to exit)"
     while 1 == 1:
         repl_prompt()
         mut eof := 0
@@ -102,17 +108,17 @@ fn run_repl(initial_db: string, initial_format: string):
             put "  .quit                 Exit REPL"
             continue
         if line == ".tables":
-            run_one_sql("SHOW TABLES", db_path, format, "", 0)
+            run_one_sql("SHOW TABLES", db_path, db_pass, format, "", 0)
             continue
         if sql_starts_with_ci(line, ".schema ") == 1:
             tgt := str_trim(substring(line, 8, len(line) - 8))
-            run_one_sql("DESCRIBE " + tgt, db_path, format, "", 0)
+            run_one_sql("DESCRIBE " + tgt, db_path, db_pass, format, "", 0)
             continue
         if sql_starts_with_ci(line, ".format ") == 1:
             format = sql_str_lower(str_trim(substring(line, 8, len(line) - 8)))
             put "Format set to: " + format
             continue
-        run_multi_sql(line, db_path, format, "", 0)
+        run_multi_sql(line, db_path, db_pass, format, "", 0)
 
 fn main() -> int:
     if sys_arg_has("-h") == 1 or sys_arg_has("--help") == 1:
@@ -123,6 +129,7 @@ fn main() -> int:
         return 0
 
     mut db_path := ""
+    mut db_pass := ""
     mut format := "table"
     mut out_path := ""
     mut script_path := ""
@@ -139,6 +146,11 @@ fn main() -> int:
                 put "Error: missing value for " + a
                 return 2
             i = i + 1; db_path = sys_arg(i)
+        elif a == "-p" or a == "--password":
+            if i + 1 >= argc:
+                put "Error: missing value for " + a
+                return 2
+            i = i + 1; db_pass = sys_arg(i)
         elif a == "-f" or a == "--format":
             if i + 1 >= argc:
                 put "Error: missing value for " + a
@@ -172,11 +184,11 @@ fn main() -> int:
         if file_exists(script_path) == 0:
             put "Error: SQL script not found: " + script_path
             return 1
-        return run_multi_sql(file_read(script_path), db_path, format, out_path, quiet)
+        return run_multi_sql(file_read(script_path), db_path, db_pass, format, out_path, quiet)
     if repl == 1 or (argc == 0):
-        run_repl(db_path, format)
+        run_repl(db_path, db_pass, format)
         return 0
     if sql == "":
         print_usage()
         return 2
-    return run_multi_sql(sql, db_path, format, out_path, quiet)
+    return run_multi_sql(sql, db_path, db_pass, format, out_path, quiet)

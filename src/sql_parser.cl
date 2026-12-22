@@ -36,7 +36,7 @@ model WhereCond:
     joiner: string := "AND"  // AND / OR linking from previous condition
 
 model SqlQuery:
-    stmt: string := "SELECT"   // SELECT, CREATE, CTAS, DROP, CREATE_DB, DROP_DB, USE_DB, SHOW_DBS, ALTER_ADD, COPY, EXPLAIN, INSERT, UPDATE, DELETE, SHOW, DESCRIBE
+    stmt: string := "SELECT"   // SELECT, CREATE, CTAS, DROP, CREATE_DB, DROP_DB, USE_DB, SHOW_DBS, ENCRYPT_DB, UNLOCK_DB, DECRYPT_DB, ALTER_ADD, COPY, EXPLAIN, INSERT, UPDATE, DELETE, SHOW, DESCRIBE
     distinct: int := 0
     select_items: vector[SelectItem]
     from_src: string := ""
@@ -326,6 +326,30 @@ fn sql_parse(sql: string) -> SqlQuery:
             q.error = "Expected database name after USE"
             return q
         q.table_name = toks[(1)].text
+        return q
+
+    if sql_tok_kw(toks[(0)], "ENCRYPT") == 1 or sql_tok_kw(toks[(0)], "UNLOCK") == 1 or sql_tok_kw(toks[(0)], "DECRYPT") == 1 or sql_tok_kw(toks[(0)], "AUTH") == 1:
+        kw0 := sql_str_upper(toks[(0)].text)
+        if kw0 == "ENCRYPT":
+            q.stmt = "ENCRYPT_DB"
+        elif kw0 == "DECRYPT":
+            q.stmt = "DECRYPT_DB"
+        else:
+            q.stmt = "UNLOCK_DB"
+        pos = 1
+        if pos < nt and sql_tok_kw(toks[(pos)], "DATABASE") == 1: pos = pos + 1
+        if pos >= nt:
+            q.ok = 0
+            q.error = "Expected password after " + kw0
+            return q
+        q.table_name = toks[(pos)].text
+        return q
+
+    if sql_tok_kw(toks[(0)], "SET") == 1 and nt >= 3 and sql_tok_kw(toks[(1)], "PASSWORD") == 1:
+        q.stmt = "ENCRYPT_DB"
+        pos = 2
+        if toks[(pos)].text == "=" and pos + 1 < nt: pos = pos + 1
+        q.table_name = toks[(pos)].text
         return q
 
     if sql_tok_kw(toks[(0)], "DESCRIBE") == 1 or sql_tok_kw(toks[(0)], "DESC") == 1:

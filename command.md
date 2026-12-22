@@ -26,6 +26,7 @@ cat data.csv | ./bin/cluster-sql "SELECT COUNT(*) FROM -" -f csv -q
 | Flag | Description | Default |
 | --- | --- | --- |
 | `-d, --db <file.cdb>` | Persistent single-file `.cdb` database | None (auto-set by `CREATE DATABASE` / `USE`) |
+| `-p, --password <secret>` | Password for encrypted `.cdb` database (ChaCha20-Poly1305 AEAD) | None |
 | `-f, --format <fmt>` | Output format: `table \| csv \| tsv \| json \| jsonl \| md` | `table` |
 | `-s, --script <file.sql>` | Execute a multi-statement `;`-separated `.sql` script | None |
 | `-o, --output <path>` | Write query output to a file instead of stdout | stdout |
@@ -46,6 +47,9 @@ cat data.csv | ./bin/cluster-sql "SELECT COUNT(*) FROM -" -f csv -q
 | `SHOW DATABASES;` | Lists all `.cdb` files in the current directory with table counts |
 | `DROP DATABASE <name>;` | Deletes `<name>.cdb` |
 | `DROP DATABASE IF EXISTS <name>;` | Deletes `<name>.cdb` if it exists |
+| `ENCRYPT DATABASE '<pass>';` | Encrypts active `.cdb` on disk with ChaCha20-Poly1305 AEAD + 2048-round SHA-256 KDF |
+| `UNLOCK DATABASE '<pass>';` | Unlocks an encrypted `.cdb` in the current REPL/script session |
+| `DECRYPT DATABASE '<pass>';` | Verifies password and restores `.cdb` to plaintext |
 
 ---
 

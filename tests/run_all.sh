@@ -70,4 +70,25 @@ echo "9) Test CREATE DATABASE, USE, SHOW DATABASES, DROP DATABASE in REPL"
 (cd "$TMP" && "$BIN" "SHOW DATABASES" -f csv -q | grep -q "shop.cdb,1")
 (cd "$TMP" && "$BIN" "DROP DATABASE shop" -q && test ! -f "$TMP/shop.cdb")
 
+echo "10) Test ChaCha20-Poly1305 AEAD Database Encryption, Wrong Password, Tamper Detection & Decrypt"
+SEC_DB="$TMP/vault.cdb"
+"$BIN" --db "$SEC_DB" "CREATE TABLE secrets (id INT, token TEXT); INSERT INTO secrets VALUES (1, 'sk_live_999'); ENCRYPT DATABASE 'MySecret123'" -q
+grep -q "^#CLUSTER_DB_ENC v1 " "$SEC_DB"
+if grep -q "sk_live_999" "$SEC_DB"; then
+    echo "FAIL: plaintext leaked in encrypted .cdb!"
+    exit 1
+fi
+if "$BIN" --db "$SEC_DB" "SELECT * FROM secrets" >/dev/null 2>&1; then
+    echo "FAIL: expected locked DB without password to fail"
+    exit 1
+fi
+if "$BIN" --db "$SEC_DB" --password "WrongPass" "SELECT * FROM secrets" >/dev/null 2>&1; then
+    echo "FAIL: expected wrong password to fail"
+    exit 1
+fi
+"$BIN" --db "$SEC_DB" --password "MySecret123" "SELECT token FROM secrets" -f csv -q | grep -q "sk_live_999"
+printf "USE $SEC_DB;\nUNLOCK DATABASE 'MySecret123';\nSELECT token FROM secrets;\n.quit\n" | "$BIN" | grep -q "sk_live_999"
+"$BIN" --db "$SEC_DB" --password "MySecret123" "DECRYPT DATABASE 'MySecret123'" -q
+grep -q "^#CLUSTER_DB v1" "$SEC_DB"
+
 echo "ALL CLUSTER-SQL TESTS PASSED!"

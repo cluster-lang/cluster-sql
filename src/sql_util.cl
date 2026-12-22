@@ -3,6 +3,11 @@
 import std.strings
 import std.strbuf
 import std.sysutil
+import std.crypto
+
+extern fn fopen(path: ptr, mode: ptr) -> ptr
+extern fn fread(buf: ptr, sz: int, cnt: int, fp: ptr) -> int
+extern fn fclose(fp: ptr) -> int
 
 model TableData:
     cols: vector[string]
@@ -405,7 +410,7 @@ fn sql_read_stdin_line(&eof: int) -> string:
     strbuf_free(sb)
     return out
 
-fn sql_load_source(src_name: string, db_path: string, &err: string) -> TableData:
+fn sql_load_source_sec(src_name: string, db_path: string, db_pass: string, &err: string) -> TableData:
     if src_name == "stdin" or src_name == "-":
         raw := sql_read_stdin_all()
         trimmed := str_trim(raw)
@@ -423,10 +428,13 @@ fn sql_load_source(src_name: string, db_path: string, &err: string) -> TableData
 
     // Try .cdb database table lookup
     if db_path != "" and file_exists(db_path) == 1:
-        return sql_cdb_read_table(db_path, src_name, err)
+        return sql_cdb_read_table_sec(db_path, db_pass, src_name, err)
 
     err = "Table or file not found: " + src_name
     return TableData(cols=vector[string](), rows=vector[vector[string]]())
+
+fn sql_load_source(src_name: string, db_path: string, &err: string) -> TableData:
+    return sql_load_source_sec(src_name, db_path, "", err)
 
 // --- Embedded .cdb Single-File Persistent Database Format ---
 // Format: sections starting with "@TABLE <name>" followed by "@COLS c1\tc2..." and "@ROW v1\tv2..."
@@ -478,10 +486,37 @@ fn sql_split_tab_cells(line: string) -> vector[string]:
         i = i + 1
     return out
 
-fn sql_cdb_load_all(db_path: string, &names: vector[string], &tables: vector[TableData]):
-    if file_exists(db_path) == 0:
-        return
-    raw := file_read(db_path)
+fn sql_random_bytes(n: int) -> vector[int]:
+    out := vector[int]()
+    fp := fopen(str_cstr("/dev/urandom"), str_cstr("rb"))
+    if fp != null:
+        buf := mem_alloc(n + 4)
+        got := fread(buf, 1, n, fp)
+        fclose(fp)
+        mut i := 0
+        while i < got:
+            list_push(out, ptr_read_u8(ptr_add(buf, i)) & 255)
+            i = i + 1
+        mem_free(buf)
+    mut seed := sys_time_ms() ^ (sys_mono_ms() * 1315423911)
+    while list_size(out) < n:
+        seed = (seed * 6364136223846793005 + 1442695040888963407)
+        list_push(out, (seed >> 24) & 255)
+    return out
+
+fn sql_derive_key32(pass: string, salt16: vector[int]) -> vector[int]:
+    salt_hex := bytes_to_hex(salt16)
+    mut acc := sha256(salt_hex + ":" + pass)
+    mut r := 0
+    while r < 256:
+        acc = sha256(acc + ":" + salt_hex)
+        r = r + 1
+    ikm := str_to_bytes(acc)
+    prk := hkdf_extract(salt16, ikm)
+    info := str_to_bytes("cluster-sql-cdb-v1")
+    return hkdf_expand(prk, info, 32)
+
+fn sql_cdb_parse_text(raw: string, &names: vector[string], &tables: vector[TableData]):
     lines := sql_split_lines(raw)
     mut cur_idx := -1
     mut i := 0
@@ -499,7 +534,68 @@ fn sql_cdb_load_all(db_path: string, &names: vector[string], &tables: vector[Tab
             list_push(tables[(cur_idx)].rows, row)
         i = i + 1
 
-fn sql_cdb_save_all(db_path: string, names: vector[string], tables: vector[TableData]) -> int:
+fn sql_cdb_is_encrypted(db_path: string) -> int:
+    if file_exists(db_path) == 0:
+        return 0
+    raw := file_read(db_path)
+    return if str_starts_with(raw, "#CLUSTER_DB_ENC v1 ") == 1: 1 else: 0
+
+fn sql_cdb_load_all_sec(db_path: string, pass: string, &names: vector[string], &tables: vector[TableData], &err: string):
+    if file_exists(db_path) == 0:
+        return
+    raw := file_read(db_path)
+    if str_starts_with(raw, "#CLUSTER_DB_ENC v1 ") == 1:
+        if pass == "":
+            err = "Database is encrypted. Run: UNLOCK DATABASE '<password>'; or pass --password"
+            return
+        // Format: #CLUSTER_DB_ENC v1 <salt_hex_32> <nonce_hex_24> <ct_tag_b64>
+        mut pos := 19
+        while pos < len(raw) and byte_at(raw, pos) == 32: pos = pos + 1
+        s0 := pos
+        while pos < len(raw) and byte_at(raw, pos) != 32: pos = pos + 1
+        salt_hex := substring(raw, s0, pos - s0)
+        while pos < len(raw) and byte_at(raw, pos) == 32: pos = pos + 1
+        n0 := pos
+        while pos < len(raw) and byte_at(raw, pos) != 32: pos = pos + 1
+        nonce_hex := substring(raw, n0, pos - n0)
+        while pos < len(raw) and byte_at(raw, pos) == 32: pos = pos + 1
+        ct_b64 := str_trim(substring(raw, pos, len(raw) - pos))
+        salt16 := hex_to_bytes(salt_hex)
+        nonce12 := hex_to_bytes(nonce_hex)
+        if list_size(salt16) != 16 or list_size(nonce12) != 12:
+            err = "Corrupted encrypted database header"
+            return
+        out_len_buf := mem_alloc(8)
+        ct_ptr := base64_decode_ptr(ct_b64, out_len_buf)
+        ct_len := ptr_read(out_len_buf)
+        mem_free(out_len_buf)
+        if ct_ptr == null or ct_len < 16:
+            if ct_ptr != null: mem_free(ct_ptr)
+            err = "Corrupted encrypted database payload"
+            return
+        ct_vec := vector[int]()
+        mut k := 0
+        while k < ct_len:
+            list_push(ct_vec, ptr_read_u8(ptr_add(ct_ptr, k)) & 255)
+            k = k + 1
+        mem_free(ct_ptr)
+        key32 := sql_derive_key32(pass, salt16)
+        aad := str_to_bytes("#CLUSTER_DB_ENC v1")
+        mut ok := 0
+        pt_vec := chacha20_poly1305_open(key32, nonce12, aad, ct_vec, ok)
+        if ok == 0:
+            err = "Authentication failed: wrong password or tampered database"
+            return
+        plain := bytes_to_str(pt_vec)
+        sql_cdb_parse_text(plain, names, tables)
+        return
+    sql_cdb_parse_text(raw, names, tables)
+
+fn sql_cdb_load_all(db_path: string, &names: vector[string], &tables: vector[TableData]):
+    mut err := ""
+    sql_cdb_load_all_sec(db_path, "", names, tables, err)
+
+fn sql_cdb_serialize(names: vector[string], tables: vector[TableData]) -> string:
     sb := strbuf_new(1024)
     strbuf_push(sb, "#CLUSTER_DB v1\n")
     mut ti := 0
@@ -527,12 +623,38 @@ fn sql_cdb_save_all(db_path: string, names: vector[string], tables: vector[Table
         ti = ti + 1
     out := strbuf_finish(sb)
     strbuf_free(sb)
-    return file_write(db_path, out)
+    return out
 
-fn sql_cdb_read_table(db_path: string, table_name: string, &err: string) -> TableData:
+fn sql_cdb_save_all_sec(db_path: string, pass: string, names: vector[string], tables: vector[TableData]) -> int:
+    plain := sql_cdb_serialize(names, tables)
+    if pass == "":
+        return file_write(db_path, plain)
+    salt16 := sql_random_bytes(16)
+    nonce12 := sql_random_bytes(12)
+    key32 := sql_derive_key32(pass, salt16)
+    aad := str_to_bytes("#CLUSTER_DB_ENC v1")
+    pt := str_to_bytes(plain)
+    ct_tag := chacha20_poly1305_seal(key32, nonce12, aad, pt)
+    n_ct := list_size(ct_tag)
+    cbuf := mem_alloc(n_ct + 4)
+    mut i := 0
+    while i < n_ct:
+        ptr_write_u8(ptr_add(cbuf, i), ct_tag[(i)] & 255)
+        i = i + 1
+    b64 := base64_encode_ptr(cbuf, n_ct)
+    mem_free(cbuf)
+    enc_line := "#CLUSTER_DB_ENC v1 " + bytes_to_hex(salt16) + " " + bytes_to_hex(nonce12) + " " + b64 + "\n"
+    return file_write(db_path, enc_line)
+
+fn sql_cdb_save_all(db_path: string, names: vector[string], tables: vector[TableData]) -> int:
+    return sql_cdb_save_all_sec(db_path, "", names, tables)
+
+fn sql_cdb_read_table_sec(db_path: string, pass: string, table_name: string, &err: string) -> TableData:
     names := vector[string]()
     tables := vector[TableData]()
-    sql_cdb_load_all(db_path, names, tables)
+    sql_cdb_load_all_sec(db_path, pass, names, tables, err)
+    if err != "":
+        return TableData(cols=vector[string](), rows=vector[vector[string]]())
     target := sql_str_lower(table_name)
     mut i := 0
     while i < list_size(names):
@@ -541,3 +663,6 @@ fn sql_cdb_read_table(db_path: string, table_name: string, &err: string) -> Tabl
         i = i + 1
     err = "Table not found in database: " + table_name
     return TableData(cols=vector[string](), rows=vector[vector[string]]())
+
+fn sql_cdb_read_table(db_path: string, table_name: string, &err: string) -> TableData:
+    return sql_cdb_read_table_sec(db_path, "", table_name, err)

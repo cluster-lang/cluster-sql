@@ -1,0 +1,11 @@
+#CLUSTER_DB v1
+@TABLE users
+@COLS id	name	role	score	active
+@ROW 1	Zaid	admin	98.5	1
+@ROW 2	Aisha	dev	91.0	1
+@TABLE paid_orders
+@COLS id	city	price
+@ROW 101	Delhi	49.50
+@ROW 102	Mumbai	120.00
+@ROW 104	Bangalore	85.25
+@ROW 105	Mumbai	30.00
