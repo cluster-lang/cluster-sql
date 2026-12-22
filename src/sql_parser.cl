@@ -14,10 +14,18 @@ model SelectItem:
     alias: string := ""
     agg: string := ""     // "", "COUNT", "SUM", "AVG", "MIN", "MAX"
     arg: string := ""
-    fn_name: string := "" // "", "UPPER", "LOWER", "LENGTH", "TRIM", "ROUND", "COALESCE"
+    fn_name: string := "" // "", "UPPER", "LOWER", "LENGTH", "TRIM", "ROUND", "COALESCE", "CONCAT", "SUBSTR", "REPLACE", "ABS", "NOW", "TODAY"
     fn_arg2: string := ""
+    fn_arg3: string := ""
     arith_op: string := "" // "", "+", "-", "*", "/"
     rhs: string := ""
+    // CASE WHEN col op val THEN then_v ELSE else_v END
+    is_case: int := 0
+    case_col: string := ""
+    case_op: string := "="
+    case_val: string := ""
+    case_then: string := ""
+    case_else: string := ""
 
 model WhereCond:
     col: string := ""
@@ -28,7 +36,7 @@ model WhereCond:
     joiner: string := "AND"  // AND / OR linking from previous condition
 
 model SqlQuery:
-    stmt: string := "SELECT"   // SELECT, CREATE, CTAS, DROP, INSERT, UPDATE, DELETE, SHOW, DESCRIBE
+    stmt: string := "SELECT"   // SELECT, CREATE, CTAS, DROP, ALTER_ADD, COPY, EXPLAIN, INSERT, UPDATE, DELETE, SHOW, DESCRIBE
     distinct: int := 0
     select_items: vector[SelectItem]
     from_src: string := ""
@@ -317,6 +325,63 @@ fn sql_parse(sql: string) -> SqlQuery:
         q.from_src = toks[(1)].text
         return q
 
+    if sql_tok_kw(toks[(0)], "EXPLAIN") == 1:
+        q.stmt = "EXPLAIN"
+        up := sql_str_upper(sql)
+        mut e_idx := 7
+        while e_idx < len(sql) and byte_at(sql, e_idx) <= 32:
+            e_idx = e_idx + 1
+        q.union_sql = substring(sql, e_idx, len(sql) - e_idx)
+        return q
+
+    if sql_tok_kw(toks[(0)], "COPY") == 1:
+        q.stmt = "COPY"
+        // COPY (SELECT ...) TO 'out.csv'
+        mut lp := -1
+        mut rp := -1
+        mut depth := 0
+        mut k := 0
+        while k < len(sql):
+            ch := byte_at(sql, k)
+            if ch == 40:
+                if lp < 0: lp = k
+                depth = depth + 1
+            elif ch == 41:
+                depth = depth - 1
+                if depth == 0 and lp >= 0:
+                    rp = k
+                    break
+            k = k + 1
+        if lp < 0 or rp <= lp:
+            q.ok = 0
+            q.error = "Expected COPY (SELECT ...) TO 'file'"
+            return q
+        q.union_sql = str_trim(substring(sql, lp + 1, rp - lp - 1))
+        rest_toks := sql_tokenize(substring(sql, rp + 1, len(sql) - rp - 1))
+        if list_size(rest_toks) >= 2 and sql_tok_kw(rest_toks[(0)], "TO") == 1:
+            q.from_src = rest_toks[(1)].text
+        elif list_size(rest_toks) >= 1:
+            q.from_src = rest_toks[(0)].text
+        else:
+            q.ok = 0
+            q.error = "Missing destination path after COPY (...) TO"
+        return q
+
+    if sql_tok_kw(toks[(0)], "ALTER") == 1:
+        q.stmt = "ALTER_ADD"
+        pos = 1
+        if pos < nt and sql_tok_kw(toks[(pos)], "TABLE") == 1: pos = pos + 1
+        if pos >= nt:
+            q.ok = 0; q.error = "Expected table name after ALTER TABLE"; return q
+        q.table_name = toks[(pos)].text
+        pos = pos + 1
+        if pos < nt and sql_tok_kw(toks[(pos)], "ADD") == 1: pos = pos + 1
+        if pos < nt and sql_tok_kw(toks[(pos)], "COLUMN") == 1: pos = pos + 1
+        if pos >= nt:
+            q.ok = 0; q.error = "Expected column name in ALTER TABLE ADD COLUMN"; return q
+        list_push(q.col_defs, toks[(pos)].text)
+        return q
+
     if sql_tok_kw(toks[(0)], "DROP") == 1:
         q.stmt = "DROP"
         pos = 1
@@ -467,10 +532,10 @@ fn sql_parse(sql: string) -> SqlQuery:
                 pos = pos + 1
             item.expr = u + "(" + item.arg + ")"
             item.alias = item.expr
-        elif (u == "UPPER" or u == "LOWER" or u == "LENGTH" or u == "TRIM" or u == "ROUND" or u == "COALESCE") and pos + 1 < nt and toks[(pos + 1)].text == "(":
+        elif (u == "UPPER" or u == "LOWER" or u == "LENGTH" or u == "TRIM" or u == "ROUND" or u == "COALESCE" or u == "CONCAT" or u == "SUBSTR" or u == "REPLACE" or u == "ABS" or u == "NOW" or u == "TODAY") and pos + 1 < nt and toks[(pos + 1)].text == "(":
             item.fn_name = u
             pos = pos + 2
-            if pos < nt:
+            if pos < nt and toks[(pos)].text != ")":
                 item.arg = toks[(pos)].text
                 pos = pos + 1
             if pos < nt and toks[(pos)].text == ",":
@@ -478,10 +543,33 @@ fn sql_parse(sql: string) -> SqlQuery:
                 if pos < nt:
                     item.fn_arg2 = toks[(pos)].text
                     pos = pos + 1
+            if pos < nt and toks[(pos)].text == ",":
+                pos = pos + 1
+                if pos < nt:
+                    item.fn_arg3 = toks[(pos)].text
+                    pos = pos + 1
             if pos < nt and toks[(pos)].text == ")":
                 pos = pos + 1
             item.expr = u + "(" + item.arg + ")"
             item.alias = item.expr
+        elif u == "CASE":
+            item.is_case = 1
+            pos = pos + 1
+            if pos < nt and sql_tok_kw(toks[(pos)], "WHEN") == 1: pos = pos + 1
+            if pos < nt: item.case_col = toks[(pos)].text; pos = pos + 1
+            if pos < nt:
+                op_t := toks[(pos)].text
+                item.case_op = if op_t == "<>": "!=" else: op_t
+                pos = pos + 1
+            if pos < nt: item.case_val = toks[(pos)].text; pos = pos + 1
+            if pos < nt and sql_tok_kw(toks[(pos)], "THEN") == 1: pos = pos + 1
+            if pos < nt: item.case_then = toks[(pos)].text; pos = pos + 1
+            if pos < nt and sql_tok_kw(toks[(pos)], "ELSE") == 1:
+                pos = pos + 1
+                if pos < nt: item.case_else = toks[(pos)].text; pos = pos + 1
+            if pos < nt and sql_tok_kw(toks[(pos)], "END") == 1: pos = pos + 1
+            item.expr = "CASE"
+            item.alias = "case"
         else:
             item.expr = toks[(pos)].text
             item.alias = item.expr

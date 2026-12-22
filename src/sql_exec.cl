@@ -163,13 +163,59 @@ fn sql_row_key(row: vector[string]) -> string:
     return k
 
 fn sql_eval_item(it: SelectItem, cols: vector[string], row: vector[string]) -> string:
+    if it.is_case == 1:
+        cond := WhereCond(col=it.case_col, op=it.case_op, val=it.case_val, in_vals=vector[string](), joiner="AND")
+        if sql_eval_cond(cols, row, cond) == 1:
+            ci_t := sql_find_col(cols, it.case_then)
+            return if ci_t >= 0 and ci_t < list_size(row): row[(ci_t)] else: it.case_then
+        ci_e := sql_find_col(cols, it.case_else)
+        return if ci_e >= 0 and ci_e < list_size(row): row[(ci_e)] else: it.case_else
     if it.fn_name != "":
+        if it.fn_name == "NOW" or it.fn_name == "TODAY":
+            return to_text(sys_time_ms() / 1000)
         ci := sql_find_col(cols, it.arg)
         v := if ci >= 0 and ci < list_size(row): row[(ci)] else: it.arg
         if it.fn_name == "UPPER": return sql_str_upper(v)
         if it.fn_name == "LOWER": return sql_str_lower(v)
         if it.fn_name == "TRIM": return str_trim(v)
         if it.fn_name == "LENGTH": return to_text(len(v))
+        if it.fn_name == "ABS":
+            if sql_is_numeric(v) == 0: return v
+            vx := sql_parse_x10k(v)
+            return sql_fmt_x10k(if vx < 0: -vx else: vx)
+        if it.fn_name == "CONCAT":
+            ci2 := sql_find_col(cols, it.fn_arg2)
+            v2 := if ci2 >= 0 and ci2 < list_size(row): row[(ci2)] else: it.fn_arg2
+            if it.fn_arg3 != "":
+                ci3 := sql_find_col(cols, it.fn_arg3)
+                v3 := if ci3 >= 0 and ci3 < list_size(row): row[(ci3)] else: it.fn_arg3
+                return v + v2 + v3
+            return v + v2
+        if it.fn_name == "SUBSTR":
+            mut st_i := if sql_is_numeric(it.fn_arg2) == 1: (sql_parse_x10k(it.fn_arg2) / 10000) - 1 else: 0
+            if st_i < 0: st_i = 0
+            if st_i >= len(v): return ""
+            mut ln := len(v) - st_i
+            if it.fn_arg3 != "" and sql_is_numeric(it.fn_arg3) == 1:
+                ln = sql_parse_x10k(it.fn_arg3) / 10000
+            if ln < 0: ln = 0
+            if st_i + ln > len(v): ln = len(v) - st_i
+            return substring(v, st_i, ln)
+        if it.fn_name == "REPLACE":
+            if it.fn_arg2 == "": return v
+            olen := len(it.fn_arg2)
+            sb := strbuf_new(len(v) + 16)
+            mut ri := 0
+            while ri < len(v):
+                if ri + olen <= len(v) and substring(v, ri, olen) == it.fn_arg2:
+                    strbuf_push(sb, it.fn_arg3)
+                    ri = ri + olen
+                else:
+                    strbuf_push_char(sb, byte_at(v, ri))
+                    ri = ri + 1
+            out := strbuf_finish(sb)
+            strbuf_free(sb)
+            return out
         if it.fn_name == "COALESCE":
             if v != "": return v
             ci2 := sql_find_col(cols, it.fn_arg2)
@@ -265,6 +311,47 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
             list_push(drows, [tbl.cols[(c)], typ, to_text(non_null), to_text(nrows), sample])
             c = c + 1
         return ExecResult(ok=1, table=TableData(cols=["column", "type", "non_null", "total_rows", "sample"], rows=drows))
+
+    if q.stmt == "EXPLAIN":
+        sub_q := sql_parse(q.union_sql)
+        if sub_q.ok == 0:
+            return ExecResult(ok=0, error=sub_q.error, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        erows := vector[vector[string]]()
+        list_push(erows, ["statement", sub_q.stmt])
+        list_push(erows, ["source", sub_q.from_src])
+        if sub_q.join_src != "":
+            list_push(erows, ["join", sub_q.join_type + " JOIN " + sub_q.join_src + " ON " + sub_q.join_left_col + "=" + sub_q.join_right_col])
+        list_push(erows, ["where_predicates", to_text(list_size(sub_q.where_conds))])
+        list_push(erows, ["group_by_cols", to_text(list_size(sub_q.group_cols))])
+        list_push(erows, ["order_by_cols", to_text(list_size(sub_q.order_cols))])
+        if sub_q.limit_n >= 0:
+            list_push(erows, ["limit", to_text(sub_q.limit_n)])
+        return ExecResult(ok=1, table=TableData(cols=["step", "detail"], rows=erows))
+
+    if q.stmt == "ALTER_ADD":
+        if db_path == "":
+            return ExecResult(ok=0, error="ALTER TABLE requires --db <file.cdb>", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        names := vector[string]()
+        tables := vector[TableData]()
+        sql_cdb_load_all(db_path, names, tables)
+        target := sql_str_lower(q.table_name)
+        mut tidx := -1
+        mut i := 0
+        while i < list_size(names):
+            if sql_str_lower(names[(i)]) == target:
+                tidx = i
+                break
+            i = i + 1
+        if tidx < 0:
+            return ExecResult(ok=0, error="Table not found: " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        new_col := q.col_defs[(0)]
+        list_push(tables[(tidx)].cols, new_col)
+        mut ri := 0
+        while ri < list_size(tables[(tidx)].rows):
+            list_push(tables[(tidx)].rows[(ri)], "")
+            ri = ri + 1
+        sql_cdb_save_all(db_path, names, tables)
+        return ExecResult(ok=1, message="Added column " + new_col + " to " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
     if q.stmt == "CTAS":
         if db_path == "":
@@ -569,7 +656,7 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
                     ci = ci + 1
             else:
                 has_star_only = 0
-                if it.fn_name == "" and it.arith_op == "":
+                if it.fn_name == "" and it.arith_op == "" and it.is_case == 0:
                     ci := sql_find_col(src_tbl.cols, it.expr)
                     if ci < 0:
                         return ExecResult(ok=0, error="Unknown column: " + it.expr, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))

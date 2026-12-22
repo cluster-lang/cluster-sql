@@ -27,6 +27,23 @@ fn print_usage():
 fn run_one_sql(sql: string, db_path: string, format: string, out_path: string, quiet: int) -> int:
     t0 := sys_mono_ms()
     q := sql_parse(sql)
+    if q.stmt == "COPY":
+        sub_q := sql_parse(q.union_sql)
+        sub_res := sql_execute(sub_q, db_path)
+        if sub_res.ok == 0:
+            put "SQL Error: " + sub_res.error
+            return 1
+        mut exp_fmt := "csv"
+        if sql_ends_with_ci(q.from_src, ".json") == 1: exp_fmt = "json"
+        elif sql_ends_with_ci(q.from_src, ".jsonl") == 1 or sql_ends_with_ci(q.from_src, ".ndjson") == 1: exp_fmt = "jsonl"
+        elif sql_ends_with_ci(q.from_src, ".tsv") == 1: exp_fmt = "tsv"
+        elif sql_ends_with_ci(q.from_src, ".md") == 1: exp_fmt = "md"
+        rendered := fmt_render_table(sub_res.table, exp_fmt)
+        file_write(q.from_src, rendered)
+        dt := sys_mono_ms() - t0
+        if quiet == 0:
+            put "[OK] Exported " + to_text(list_size(sub_res.table.rows)) + " row(s) -> " + q.from_src + " (" + to_text(dt) + " ms)"
+        return 0
     res := sql_execute(q, db_path)
     if res.ok == 0:
         put "SQL Error: " + res.error
@@ -57,15 +74,37 @@ fn run_multi_sql(sql_text: string, db_path: string, format: string, out_path: st
         i = i + 1
     return 0
 
-fn run_repl(db_path: string, format: string):
-    put "cluster-sql 1.1.0 REPL (type 'exit' or '.quit' to quit)"
+fn repl_prompt():
+    sys_posix_write(1, str_cstr("cl-sql> "), 8)
+
+fn run_repl(db_path: string, initial_format: string):
+    mut format := initial_format
+    put "cluster-sql 1.2.0 REPL (type '.help' for commands, '.quit' to exit)"
     while 1 == 1:
-        print("sql> ")
+        repl_prompt()
         mut eof := 0
         line := str_trim(sql_read_stdin_line(eof))
         if eof == 1 or line == "exit" or line == "quit" or line == ".quit" or line == ".exit":
             break
         if line == "":
+            continue
+        if line == ".help":
+            put "REPL commands:"
+            put "  .tables               List tables in --db"
+            put "  .schema <file|table>  Show column types & stats"
+            put "  .format <fmt>         Set output format (table|csv|tsv|json|jsonl|md)"
+            put "  .quit                 Exit REPL"
+            continue
+        if line == ".tables":
+            run_one_sql("SHOW TABLES", db_path, format, "", 0)
+            continue
+        if sql_starts_with_ci(line, ".schema ") == 1:
+            tgt := str_trim(substring(line, 8, len(line) - 8))
+            run_one_sql("DESCRIBE " + tgt, db_path, format, "", 0)
+            continue
+        if sql_starts_with_ci(line, ".format ") == 1:
+            format = sql_str_lower(str_trim(substring(line, 8, len(line) - 8)))
+            put "Format set to: " + format
             continue
         run_multi_sql(line, db_path, format, "", 0)
 

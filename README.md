@@ -8,10 +8,10 @@ An embedded SQL + NoSQL-JSONL query engine and single-file `.cdb` database CLI. 
 
 ## Features
 - **Direct File SQL (Zero ETL):** Query `.csv`, `.tsv`, `.jsonl` / `.ndjson`, or `stdin` (`FROM -`) directly.
-- **Full Analytical Queries:** `SELECT [DISTINCT]`, scalar functions (`UPPER`, `LOWER`, `LENGTH`, `TRIM`, `ROUND`, `COALESCE`), arithmetic (`+`, `-`, `*`, `/`), `WHERE` (`=`, `!=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `LIKE`, `NOT LIKE`, `IN`, `NOT IN`, `IS NULL`, `IS NOT NULL`, `AND`, `OR`), `INNER JOIN` / `LEFT JOIN`, `GROUP BY`, `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, multi-column `ORDER BY [ASC|DESC]`, `LIMIT`, `OFFSET`, and `UNION` / `UNION ALL`.
-- **Schema Inspection & Persistent `.cdb` DB:** `DESCRIBE <file_or_table>`, `CREATE TABLE`, `CREATE TABLE ... AS SELECT ...` (CTAS), `DROP TABLE [IF EXISTS]`, `INSERT INTO`, `UPDATE`, `DELETE`, `SHOW TABLES`, plus multi-statement `;` and `--script <file.sql>`.
+- **Full Analytical Queries:** `SELECT [DISTINCT]`, `CASE WHEN ... THEN ... ELSE ... END`, scalar functions (`UPPER`, `LOWER`, `LENGTH`, `TRIM`, `ROUND`, `COALESCE`, `CONCAT`, `SUBSTR`, `REPLACE`, `ABS`, `NOW`, `TODAY`), arithmetic (`+`, `-`, `*`, `/`), `WHERE` (`=`, `!=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `LIKE`, `NOT LIKE`, `IN`, `NOT IN`, `IS NULL`, `IS NOT NULL`, `AND`, `OR`), `INNER JOIN` / `LEFT JOIN`, `GROUP BY`, `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, multi-column `ORDER BY [ASC|DESC]`, `LIMIT`, `OFFSET`, and `UNION` / `UNION ALL`.
+- **Schema Inspection, Export & Persistent `.cdb` DB:** `DESCRIBE <file_or_table>`, `EXPLAIN <SELECT ...>`, `COPY (<SELECT ...>) TO '<file>'`, `CREATE TABLE`, `CREATE TABLE ... AS SELECT ...` (CTAS), `ALTER TABLE ... ADD COLUMN ...`, `DROP TABLE [IF EXISTS]`, `INSERT INTO`, `UPDATE`, `DELETE`, `SHOW TABLES`, plus multi-statement `;` and `--script <file.sql>`.
 - **6 Output Formats:** `-f table` (default), `csv`, `tsv`, `json`, `jsonl`, `md`.
-- **Interactive SQL REPL:** Run `cluster-sql --repl` (or with no arguments).
+- **Interactive `cl-sql>` REPL:** Run `cluster-sql` (or `--repl`) with `.tables`, `.schema`, `.format`, `.help`, `.quit`.
 
 ---
 

@@ -56,4 +56,12 @@ SELECT id, UPPER(msg) AS m FROM logs;
 EOF
 "$BIN" --db "$DB" --script "$TMP/script.sql" -f csv -q | grep -q "1,BOOT"
 
+echo "8) Test CASE WHEN, CONCAT/SUBSTR/REPLACE/ABS, ALTER TABLE, COPY TO, EXPLAIN & cl-sql> REPL"
+"$BIN" "SELECT id, CASE WHEN price >= 100 THEN 'VIP' ELSE 'STD' END AS tier, CONCAT(city, '-', status) AS tag, SUBSTR(city, 1, 3) AS code FROM $ROOT/examples/orders.csv WHERE id = 102" -f csv -q | grep -q "102,VIP,Mumbai-paid,Mum"
+"$BIN" --db "$DB" "ALTER TABLE tasks ADD COLUMN priority TEXT; UPDATE tasks SET priority = 'high' WHERE id = 1; SELECT id, priority FROM tasks" -f csv -q | grep -q "1,high"
+"$BIN" "COPY (SELECT id, city FROM $ROOT/examples/orders.csv WHERE status = 'paid' LIMIT 2) TO '$TMP/export.json'" -q
+grep -q '"city":"Delhi"' "$TMP/export.json"
+"$BIN" "EXPLAIN SELECT * FROM $ROOT/examples/orders.csv WHERE status = 'paid' LIMIT 2" -f csv -q | grep -q "where_predicates,1"
+printf ".help\n.quit\n" | "$BIN" | grep -q "cl-sql> "
+
 echo "ALL CLUSTER-SQL TESTS PASSED!"
