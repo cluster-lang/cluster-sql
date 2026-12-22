@@ -1,0 +1,115 @@
+// Entry point and interactive REPL for cluster-sql.
+
+import std.sysutil
+import std.strings
+import src.sql_util
+import src.sql_parser
+import src.sql_exec
+import src.sql_format
+
+fn print_usage():
+    put "cluster-sql 1.0.0 - Embedded Pure-Cluster SQL Engine for CSV, TSV, JSONL & .cdb"
+    put ""
+    put "USAGE:"
+    put "  cluster-sql \"<SQL>\" [options]"
+    put "  cluster-sql --db app.cdb --repl"
+    put ""
+    put "OPTIONS:"
+    put "  -d, --db <file.cdb>      Persistent single-file .cdb database"
+    put "  -f, --format <fmt>       table | csv | tsv | json | jsonl | md (default: table)"
+    put "  -o, --output <path>      Write output to file instead of stdout"
+    put "      --repl               Start interactive SQL prompt"
+    put "  -q, --quiet              Suppress row count / timing footer"
+    put "  -h, --help               Show help"
+    put "  -V, --version            Show version"
+
+fn run_one_sql(sql: string, db_path: string, format: string, out_path: string, quiet: int) -> int:
+    t0 := sys_mono_ms()
+    q := sql_parse(sql)
+    res := sql_execute(q, db_path)
+    if res.ok == 0:
+        put "SQL Error: " + res.error
+        return 1
+    dt := sys_mono_ms() - t0
+    if res.message != "":
+        if quiet == 0:
+            put res.message + " (" + to_text(dt) + " ms)"
+        return 0
+    rendered := fmt_render_table(res.table, format)
+    if out_path != "":
+        file_write(out_path, rendered)
+        if quiet == 0:
+            put "[OK] Wrote " + to_text(list_size(res.table.rows)) + " row(s) -> " + out_path + " (" + to_text(dt) + " ms)"
+    else:
+        print(rendered)
+        if quiet == 0 and format == "table":
+            put "(" + to_text(list_size(res.table.rows)) + " rows, " + to_text(dt) + " ms)"
+    return 0
+
+fn run_repl(db_path: string, format: string):
+    put "cluster-sql 1.0.0 REPL (type 'exit' or '.quit' to quit)"
+    while 1 == 1:
+        print("sql> ")
+        mut eof := 0
+        line := str_trim(sql_read_stdin_line(eof))
+        if eof == 1 or line == "exit" or line == "quit" or line == ".quit" or line == ".exit":
+            break
+        if line == "":
+            continue
+        run_one_sql(line, db_path, format, "", 0)
+
+fn main() -> int:
+    if sys_arg_has("-h") == 1 or sys_arg_has("--help") == 1:
+        print_usage()
+        return 0
+    if sys_arg_has("-V") == 1 or sys_arg_has("--version") == 1:
+        put "cluster-sql 1.0.0 (pure Cluster)"
+        return 0
+
+    mut db_path := ""
+    mut format := "table"
+    mut out_path := ""
+    mut quiet := 0
+    mut repl := 0
+    mut sql := ""
+
+    argc := sys_argc()
+    mut i := 0
+    while i < argc:
+        a := sys_arg(i)
+        if a == "-d" or a == "--db":
+            if i + 1 >= argc:
+                put "Error: missing value for " + a
+                return 2
+            i = i + 1; db_path = sys_arg(i)
+        elif a == "-f" or a == "--format":
+            if i + 1 >= argc:
+                put "Error: missing value for " + a
+                return 2
+            i = i + 1; format = sql_str_lower(sys_arg(i))
+        elif a == "-o" or a == "--output":
+            if i + 1 >= argc:
+                put "Error: missing value for " + a
+                return 2
+            i = i + 1; out_path = sys_arg(i)
+        elif a == "-q" or a == "--quiet":
+            quiet = 1
+        elif a == "--repl":
+            repl = 1
+        elif str_starts_with(a, "-") == 1:
+            put "Error: unknown option: " + a
+            return 2
+        else:
+            if sql == "":
+                sql = a
+            else:
+                sql = sql + " " + a
+        i = i + 1
+
+    if repl == 1 or (argc == 0):
+        run_repl(db_path, format)
+        return 0
+    if sql == "":
+        print_usage()
+        return 2
+    return run_one_sql(sql, db_path, format, out_path, quiet)

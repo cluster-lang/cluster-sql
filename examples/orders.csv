@@ -1,0 +1,6 @@
+id,user_id,city,status,price
+101,1,Delhi,paid,49.50
+102,2,Mumbai,paid,120.00
+103,1,Delhi,refunded,15.00
+104,3,Bangalore,paid,85.25
+105,2,Mumbai,paid,30.00

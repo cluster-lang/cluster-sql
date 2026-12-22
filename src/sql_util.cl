@@ -1,0 +1,543 @@
+// Utility, CSV/TSV/JSONL loader, .cdb persistence, and value helpers for cluster-sql.
+
+import std.strings
+import std.strbuf
+import std.sysutil
+
+model TableData:
+    cols: vector[string]
+    rows: vector[vector[string]]
+
+fn sql_str_lower(s: string) -> string:
+    n := len(s)
+    sb := strbuf_new(n + 4)
+    mut i := 0
+    while i < n:
+        c := byte_at(s, i)
+        if c >= 65 and c <= 90:
+            strbuf_push_char(sb, c + 32)
+        else:
+            strbuf_push_char(sb, c)
+        i = i + 1
+    out := strbuf_finish(sb)
+    strbuf_free(sb)
+    return out
+
+fn sql_str_upper(s: string) -> string:
+    n := len(s)
+    sb := strbuf_new(n + 4)
+    mut i := 0
+    while i < n:
+        c := byte_at(s, i)
+        if c >= 97 and c <= 122:
+            strbuf_push_char(sb, c - 32)
+        else:
+            strbuf_push_char(sb, c)
+        i = i + 1
+    out := strbuf_finish(sb)
+    strbuf_free(sb)
+    return out
+
+fn sql_starts_with_ci(s: string, pref: string) -> int:
+    if len(s) < len(pref):
+        return 0
+    if sql_str_lower(substring(s, 0, len(pref))) == sql_str_lower(pref):
+        return 1
+    return 0
+
+fn sql_ends_with_ci(s: string, suf: string) -> int:
+    if len(s) < len(suf):
+        return 0
+    if sql_str_lower(substring(s, len(s) - len(suf), len(suf))) == sql_str_lower(suf):
+        return 1
+    return 0
+
+fn sql_is_numeric(s: string) -> int:
+    t := str_trim(s)
+    n := len(t)
+    if n == 0:
+        return 0
+    mut i := 0
+    if byte_at(t, 0) == 45 or byte_at(t, 0) == 43:
+        i = 1
+    if i >= n:
+        return 0
+    mut digits := 0
+    mut dots := 0
+    while i < n:
+        c := byte_at(t, i)
+        if c >= 48 and c <= 57:
+            digits = digits + 1
+        elif c == 46 and dots == 0:
+            dots = 1
+        else:
+            return 0
+        i = i + 1
+    return if digits > 0: 1 else: 0
+
+// Parse decimal string into scaled integer x10000 for exact arithmetic without float drift
+fn sql_parse_x10k(s: string) -> int:
+    t := str_trim(s)
+    n := len(t)
+    if n == 0:
+        return 0
+    mut i := 0
+    mut sign := 1
+    if byte_at(t, 0) == 45:
+        sign = -1
+        i = 1
+    elif byte_at(t, 0) == 43:
+        i = 1
+    mut whole := 0
+    while i < n and byte_at(t, i) >= 48 and byte_at(t, i) <= 57:
+        whole = whole * 10 + (byte_at(t, i) - 48)
+        i = i + 1
+    mut frac := 0
+    mut mult := 1000
+    if i < n and byte_at(t, i) == 46:
+        i = i + 1
+        while i < n and mult >= 1 and byte_at(t, i) >= 48 and byte_at(t, i) <= 57:
+            frac = frac + (byte_at(t, i) - 48) * mult
+            mult = mult / 10
+            i = i + 1
+    return sign * (whole * 10000 + frac)
+
+fn sql_fmt_x10k(v: int) -> string:
+    mut av := v
+    mut neg := 0
+    if av < 0:
+        neg = 1
+        av = -av
+    whole := av / 10000
+    rem := av % 10000
+    if rem == 0:
+        return if neg == 1: "-" + to_text(whole) else: to_text(whole)
+    d1 := rem / 1000
+    d2 := (rem / 100) % 10
+    d3 := (rem / 10) % 10
+    d4 := rem % 10
+    mut fstr := to_text(d1) + to_text(d2) + to_text(d3) + to_text(d4)
+    while len(fstr) > 1 and byte_at(fstr, len(fstr) - 1) == 48:
+        fstr = substring(fstr, 0, len(fstr) - 1)
+    if byte_at(fstr, len(fstr) - 1) == 48:
+        fstr = substring(fstr, 0, len(fstr) - 1)
+    res := to_text(whole) + "." + fstr
+    return if neg == 1: "-" + res else: res
+
+fn sql_cmp_values(a: string, b: string) -> int:
+    if sql_is_numeric(a) == 1 and sql_is_numeric(b) == 1:
+        ax := sql_parse_x10k(a)
+        bx := sql_parse_x10k(b)
+        if ax < bx: return -1
+        if ax > bx: return 1
+        return 0
+    if a < b: return -1
+    if a > b: return 1
+    return 0
+
+// Case-insensitive SQL LIKE matching (% = any sequence, _ = single char)
+fn sql_like_match(val: string, pat: string) -> int:
+    s := sql_str_lower(val)
+    p := sql_str_lower(pat)
+    slen := len(s)
+    plen := len(p)
+    mut si := 0
+    mut pi := 0
+    mut star_pi := -1
+    mut star_si := 0
+    while si < slen:
+        if pi < plen and (byte_at(p, pi) == 95 or byte_at(p, pi) == byte_at(s, si)):
+            si = si + 1
+            pi = pi + 1
+        elif pi < plen and byte_at(p, pi) == 37:
+            star_pi = pi
+            star_si = si
+            pi = pi + 1
+        elif star_pi >= 0:
+            pi = star_pi + 1
+            star_si = star_si + 1
+            si = star_si
+        else:
+            return 0
+    while pi < plen and byte_at(p, pi) == 37:
+        pi = pi + 1
+    return if pi == plen: 1 else: 0
+
+fn sql_split_lines(src: string) -> vector[string]:
+    out := vector[string]()
+    n := len(src)
+    mut start := 0
+    mut i := 0
+    while i < n:
+        if byte_at(src, i) == 10:
+            mut end := i
+            if end > start and byte_at(src, end - 1) == 13:
+                end = end - 1
+            list_push(out, substring(src, start, end - start))
+            start = i + 1
+        i = i + 1
+    if start < n:
+        mut end := n
+        if end > start and byte_at(src, end - 1) == 13:
+            end = end - 1
+        list_push(out, substring(src, start, end - start))
+    return out
+
+fn sql_parse_csv_line(line: string, delim: int) -> vector[string]:
+    out := vector[string]()
+    n := len(line)
+    sb := strbuf_new(64)
+    mut i := 0
+    mut in_q := 0
+    while i < n:
+        c := byte_at(line, i)
+        if in_q == 1:
+            if c == 34:
+                if i + 1 < n and byte_at(line, i + 1) == 34:
+                    strbuf_push_char(sb, 34)
+                    i = i + 2
+                    continue
+                in_q = 0
+            else:
+                strbuf_push_char(sb, c)
+        else:
+            if c == 34 and sb.len == 0:
+                in_q = 1
+            elif c == delim:
+                list_push(out, str_trim(strbuf_finish(sb)))
+                strbuf_clear(sb)
+            else:
+                strbuf_push_char(sb, c)
+        i = i + 1
+    list_push(out, str_trim(strbuf_finish(sb)))
+    strbuf_free(sb)
+    return out
+
+fn sql_load_csv(src: string, delim: int) -> TableData:
+    t := TableData()
+    t.cols = vector[string]()
+    t.rows = vector[vector[string]]()
+    lines := sql_split_lines(src)
+    if list_size(lines) == 0:
+        return t
+    t.cols = sql_parse_csv_line(lines[(0)], delim)
+    ncols := list_size(t.cols)
+    mut r := 1
+    while r < list_size(lines):
+        ln := str_trim(lines[(r)])
+        if ln != "":
+            row := sql_parse_csv_line(lines[(r)], delim)
+            while list_size(row) < ncols:
+                list_push(row, "")
+            list_push(t.rows, row)
+        r = r + 1
+    return t
+
+fn sql_read_json_str(s: string, &pos: int) -> string:
+    n := len(s)
+    if pos >= n or byte_at(s, pos) != 34:
+        return ""
+    pos = pos + 1
+    sb := strbuf_new(32)
+    while pos < n:
+        c := byte_at(s, pos)
+        if c == 92 and pos + 1 < n:
+            nc := byte_at(s, pos + 1)
+            if nc == 110: strbuf_push_char(sb, 10)
+            elif nc == 116: strbuf_push_char(sb, 9)
+            elif nc == 114: strbuf_push_char(sb, 13)
+            else: strbuf_push_char(sb, nc)
+            pos = pos + 2
+            continue
+        if c == 34:
+            pos = pos + 1
+            break
+        strbuf_push_char(sb, c)
+        pos = pos + 1
+    out := strbuf_finish(sb)
+    strbuf_free(sb)
+    return out
+
+fn sql_parse_json_obj(line: string, &keys: vector[string], &vals: vector[string]):
+    n := len(line)
+    mut i := 0
+    while i < n and byte_at(line, i) != 123:
+        i = i + 1
+    if i >= n:
+        return
+    i = i + 1
+    while i < n:
+        while i < n and (byte_at(line, i) <= 32 or byte_at(line, i) == 44):
+            i = i + 1
+        if i >= n or byte_at(line, i) == 125:
+            break
+        if byte_at(line, i) != 34:
+            i = i + 1
+            continue
+        k := sql_read_json_str(line, i)
+        while i < n and byte_at(line, i) != 58:
+            i = i + 1
+        if i >= n:
+            break
+        i = i + 1
+        while i < n and byte_at(line, i) <= 32:
+            i = i + 1
+        mut v := ""
+        if i < n and byte_at(line, i) == 34:
+            v = sql_read_json_str(line, i)
+        elif i < n and (byte_at(line, i) == 123 or byte_at(line, i) == 91):
+            open_c := byte_at(line, i)
+            close_c := if open_c == 123: 125 else: 93
+            vs := i
+            mut depth := 1
+            i = i + 1
+            mut in_s := 0
+            while i < n and depth > 0:
+                ch := byte_at(line, i)
+                if in_s == 1:
+                    if ch == 92 and i + 1 < n:
+                        i = i + 2
+                        continue
+                    if ch == 34:
+                        in_s = 0
+                else:
+                    if ch == 34: in_s = 1
+                    elif ch == open_c: depth = depth + 1
+                    elif ch == close_c: depth = depth - 1
+                i = i + 1
+            v = substring(line, vs, i - vs)
+        else:
+            vs := i
+            while i < n and byte_at(line, i) != 44 and byte_at(line, i) != 125 and byte_at(line, i) > 32:
+                i = i + 1
+            v = substring(line, vs, i - vs)
+            if v == "null":
+                v = ""
+        list_push(keys, k)
+        list_push(vals, v)
+
+fn sql_load_jsonl(src: string) -> TableData:
+    t := TableData()
+    t.cols = vector[string]()
+    t.rows = vector[vector[string]]()
+    lines := sql_split_lines(src)
+    all_keys := vector[vector[string]]()
+    all_vals := vector[vector[string]]()
+
+    mut li := 0
+    while li < list_size(lines):
+        ln := str_trim(lines[(li)])
+        if ln != "" and byte_at(ln, 0) == 123:
+            ks := vector[string]()
+            vs := vector[string]()
+            sql_parse_json_obj(ln, ks, vs)
+            mut ki := 0
+            while ki < list_size(ks):
+                k := ks[(ki)]
+                mut found := 0
+                mut ci := 0
+                while ci < list_size(t.cols):
+                    if t.cols[(ci)] == k:
+                        found = 1
+                        break
+                    ci = ci + 1
+                if found == 0:
+                    list_push(t.cols, k)
+                ki = ki + 1
+            list_push(all_keys, ks)
+            list_push(all_vals, vs)
+        li = li + 1
+
+    ncols := list_size(t.cols)
+    mut ri := 0
+    while ri < list_size(all_keys):
+        row := vector[string]()
+        mut c := 0
+        while c < ncols:
+            list_push(row, "")
+            c = c + 1
+        ks := all_keys[(ri)]
+        vs := all_vals[(ri)]
+        mut ki := 0
+        while ki < list_size(ks):
+            k := ks[(ki)]
+            c = 0
+            while c < ncols:
+                if t.cols[(c)] == k:
+                    row[(c)] = vs[(ki)]
+                    break
+                c = c + 1
+            ki = ki + 1
+        list_push(t.rows, row)
+        ri = ri + 1
+    return t
+
+fn sql_read_stdin_all() -> string:
+    sb := strbuf_new(4096)
+    buf := mem_alloc(4096)
+    while 1 == 1:
+        n := sys_posix_read(0, buf, 4096)
+        if n <= 0:
+            break
+        strbuf_push_bytes(sb, buf, n)
+    mem_free(buf)
+    out := strbuf_finish(sb)
+    strbuf_free(sb)
+    return out
+
+fn sql_read_stdin_line(&eof: int) -> string:
+    one := mem_alloc(2)
+    sb := strbuf_new(128)
+    eof = 0
+    while 1 == 1:
+        n := sys_posix_read(0, one, 1)
+        if n <= 0:
+            if sb.len == 0:
+                eof = 1
+            break
+        b := ptr_read_u8(one)
+        if b == 10:
+            break
+        if b != 13:
+            strbuf_push_char(sb, b)
+    mem_free(one)
+    out := strbuf_finish(sb)
+    strbuf_free(sb)
+    return out
+
+fn sql_load_source(src_name: string, db_path: string, &err: string) -> TableData:
+    if src_name == "stdin" or src_name == "-":
+        raw := sql_read_stdin_all()
+        trimmed := str_trim(raw)
+        if len(trimmed) > 0 and byte_at(trimmed, 0) == 123:
+            return sql_load_jsonl(raw)
+        return sql_load_csv(raw, 44)
+
+    if file_exists(src_name) == 1:
+        raw := file_read(src_name)
+        if sql_ends_with_ci(src_name, ".jsonl") == 1 or sql_ends_with_ci(src_name, ".ndjson") == 1:
+            return sql_load_jsonl(raw)
+        if sql_ends_with_ci(src_name, ".tsv") == 1:
+            return sql_load_csv(raw, 9)
+        return sql_load_csv(raw, 44)
+
+    // Try .cdb database table lookup
+    if db_path != "" and file_exists(db_path) == 1:
+        return sql_cdb_read_table(db_path, src_name, err)
+
+    err = "Table or file not found: " + src_name
+    return TableData(cols=vector[string](), rows=vector[vector[string]]())
+
+// --- Embedded .cdb Single-File Persistent Database Format ---
+// Format: sections starting with "@TABLE <name>" followed by "@COLS c1\tc2..." and "@ROW v1\tv2..."
+fn sql_escape_cell(s: string) -> string:
+    n := len(s)
+    sb := strbuf_new(n + 4)
+    mut i := 0
+    while i < n:
+        c := byte_at(s, i)
+        if c == 9: strbuf_push(sb, "\\t")
+        elif c == 10: strbuf_push(sb, "\\n")
+        elif c == 13: strbuf_push(sb, "\\r")
+        elif c == 92: strbuf_push(sb, "\\\\")
+        else: strbuf_push_char(sb, c)
+        i = i + 1
+    out := strbuf_finish(sb)
+    strbuf_free(sb)
+    return out
+
+fn sql_unescape_cell(s: string) -> string:
+    n := len(s)
+    sb := strbuf_new(n + 4)
+    mut i := 0
+    while i < n:
+        c := byte_at(s, i)
+        if c == 92 and i + 1 < n:
+            nc := byte_at(s, i + 1)
+            if nc == 116: strbuf_push_char(sb, 9)
+            elif nc == 110: strbuf_push_char(sb, 10)
+            elif nc == 114: strbuf_push_char(sb, 13)
+            else: strbuf_push_char(sb, nc)
+            i = i + 2
+            continue
+        strbuf_push_char(sb, c)
+        i = i + 1
+    out := strbuf_finish(sb)
+    strbuf_free(sb)
+    return out
+
+fn sql_split_tab_cells(line: string) -> vector[string]:
+    out := vector[string]()
+    n := len(line)
+    mut start := 0
+    mut i := 0
+    while i <= n:
+        if i == n or byte_at(line, i) == 9:
+            list_push(out, sql_unescape_cell(substring(line, start, i - start)))
+            start = i + 1
+        i = i + 1
+    return out
+
+fn sql_cdb_load_all(db_path: string, &names: vector[string], &tables: vector[TableData]):
+    if file_exists(db_path) == 0:
+        return
+    raw := file_read(db_path)
+    lines := sql_split_lines(raw)
+    mut cur_idx := -1
+    mut i := 0
+    while i < list_size(lines):
+        ln := lines[(i)]
+        if str_starts_with(ln, "@TABLE ") == 1:
+            tname := str_trim(substring(ln, 7, len(ln) - 7))
+            list_push(names, tname)
+            list_push(tables, TableData(cols=vector[string](), rows=vector[vector[string]]()))
+            cur_idx = list_size(names) - 1
+        elif str_starts_with(ln, "@COLS ") == 1 and cur_idx >= 0:
+            tables[(cur_idx)].cols = sql_split_tab_cells(substring(ln, 6, len(ln) - 6))
+        elif str_starts_with(ln, "@ROW ") == 1 and cur_idx >= 0:
+            row := sql_split_tab_cells(substring(ln, 5, len(ln) - 5))
+            list_push(tables[(cur_idx)].rows, row)
+        i = i + 1
+
+fn sql_cdb_save_all(db_path: string, names: vector[string], tables: vector[TableData]) -> int:
+    sb := strbuf_new(1024)
+    strbuf_push(sb, "#CLUSTER_DB v1\n")
+    mut ti := 0
+    while ti < list_size(names):
+        strbuf_push(sb, "@TABLE " + names[(ti)] + "\n")
+        tbl := tables[(ti)]
+        strbuf_push(sb, "@COLS ")
+        mut ci := 0
+        while ci < list_size(tbl.cols):
+            if ci > 0: strbuf_push_char(sb, 9)
+            strbuf_push(sb, sql_escape_cell(tbl.cols[(ci)]))
+            ci = ci + 1
+        strbuf_push_char(sb, 10)
+        mut ri := 0
+        while ri < list_size(tbl.rows):
+            strbuf_push(sb, "@ROW ")
+            r := tbl.rows[(ri)]
+            ci = 0
+            while ci < list_size(r):
+                if ci > 0: strbuf_push_char(sb, 9)
+                strbuf_push(sb, sql_escape_cell(r[(ci)]))
+                ci = ci + 1
+            strbuf_push_char(sb, 10)
+            ri = ri + 1
+        ti = ti + 1
+    out := strbuf_finish(sb)
+    strbuf_free(sb)
+    return file_write(db_path, out)
+
+fn sql_cdb_read_table(db_path: string, table_name: string, &err: string) -> TableData:
+    names := vector[string]()
+    tables := vector[TableData]()
+    sql_cdb_load_all(db_path, names, tables)
+    target := sql_str_lower(table_name)
+    mut i := 0
+    while i < list_size(names):
+        if sql_str_lower(names[(i)]) == target:
+            return tables[(i)]
+        i = i + 1
+    err = "Table not found in database: " + table_name
+    return TableData(cols=vector[string](), rows=vector[vector[string]]())
