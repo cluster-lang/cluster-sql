@@ -17,6 +17,7 @@ fn print_usage():
     put "OPTIONS:"
     put "  -d, --db <file.cdb>      Persistent single-file .cdb database"
     put "  -f, --format <fmt>       table | csv | tsv | json | jsonl | md (default: table)"
+    put "  -s, --script <file.sql>  Execute multi-statement .sql script file"
     put "  -o, --output <path>      Write output to file instead of stdout"
     put "      --repl               Start interactive SQL prompt"
     put "  -q, --quiet              Suppress row count / timing footer"
@@ -46,8 +47,18 @@ fn run_one_sql(sql: string, db_path: string, format: string, out_path: string, q
             put "(" + to_text(list_size(res.table.rows)) + " rows, " + to_text(dt) + " ms)"
     return 0
 
+fn run_multi_sql(sql_text: string, db_path: string, format: string, out_path: string, quiet: int) -> int:
+    stmts := sql_split_statements(sql_text)
+    mut i := 0
+    while i < list_size(stmts):
+        rc := run_one_sql(stmts[(i)], db_path, format, out_path, quiet)
+        if rc != 0:
+            return rc
+        i = i + 1
+    return 0
+
 fn run_repl(db_path: string, format: string):
-    put "cluster-sql 1.0.0 REPL (type 'exit' or '.quit' to quit)"
+    put "cluster-sql 1.1.0 REPL (type 'exit' or '.quit' to quit)"
     while 1 == 1:
         print("sql> ")
         mut eof := 0
@@ -56,7 +67,7 @@ fn run_repl(db_path: string, format: string):
             break
         if line == "":
             continue
-        run_one_sql(line, db_path, format, "", 0)
+        run_multi_sql(line, db_path, format, "", 0)
 
 fn main() -> int:
     if sys_arg_has("-h") == 1 or sys_arg_has("--help") == 1:
@@ -69,6 +80,7 @@ fn main() -> int:
     mut db_path := ""
     mut format := "table"
     mut out_path := ""
+    mut script_path := ""
     mut quiet := 0
     mut repl := 0
     mut sql := ""
@@ -87,6 +99,11 @@ fn main() -> int:
                 put "Error: missing value for " + a
                 return 2
             i = i + 1; format = sql_str_lower(sys_arg(i))
+        elif a == "-s" or a == "--script":
+            if i + 1 >= argc:
+                put "Error: missing value for " + a
+                return 2
+            i = i + 1; script_path = sys_arg(i)
         elif a == "-o" or a == "--output":
             if i + 1 >= argc:
                 put "Error: missing value for " + a
@@ -106,10 +123,15 @@ fn main() -> int:
                 sql = sql + " " + a
         i = i + 1
 
+    if script_path != "":
+        if file_exists(script_path) == 0:
+            put "Error: SQL script not found: " + script_path
+            return 1
+        return run_multi_sql(file_read(script_path), db_path, format, out_path, quiet)
     if repl == 1 or (argc == 0):
         run_repl(db_path, format)
         return 0
     if sql == "":
         print_usage()
         return 2
-    return run_one_sql(sql, db_path, format, out_path, quiet)
+    return run_multi_sql(sql, db_path, format, out_path, quiet)

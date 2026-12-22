@@ -41,4 +41,19 @@ DB="$TMP/app.cdb"
 "$BIN" --db "$DB" "SHOW TABLES" -f csv -q | grep -q "tasks,1"
 "$BIN" --db "$DB" "SELECT id, title, done FROM tasks" -f csv -q | grep -q "1,Build cluster-sql,1"
 
+echo "7) Test BETWEEN, NOT IN, HAVING, multi-ORDER BY, scalar fns, math, DESCRIBE, CTAS, DROP, UNION ALL & --script"
+"$BIN" "SELECT id, UPPER(city) AS c, ROUND(price, 0) AS rp, price * 2 AS dbl FROM $ROOT/examples/orders.csv WHERE price BETWEEN 30 AND 100 AND status NOT IN ('refunded') ORDER BY c ASC, price DESC" -f csv -q | grep -q "104,BANGALORE,85,170.5"
+"$BIN" "SELECT city, COUNT(*) AS cnt, SUM(price) AS tot FROM $ROOT/examples/orders.csv WHERE status = 'paid' GROUP BY city HAVING COUNT(*) >= 2" -f csv -q | grep -q "Mumbai,2,150"
+"$BIN" "DESCRIBE $ROOT/examples/orders.csv" -f csv -q | grep -q "price,REAL,5,5"
+"$BIN" --db "$DB" "CREATE TABLE paid_orders AS SELECT id, city, price FROM $ROOT/examples/orders.csv WHERE status = 'paid'" -q
+"$BIN" --db "$DB" "SELECT COUNT(*) FROM paid_orders" -f csv -q | grep -q "4"
+"$BIN" --db "$DB" "DROP TABLE IF EXISTS paid_orders; DROP TABLE IF EXISTS missing_tbl" -q
+"$BIN" "SELECT city FROM $ROOT/examples/orders.csv WHERE id = 101 UNION ALL SELECT city FROM $ROOT/examples/orders.csv WHERE id = 102" -f csv -q | grep -q "Mumbai"
+cat > "$TMP/script.sql" << EOF
+CREATE TABLE logs (id INT, msg TEXT);
+INSERT INTO logs VALUES (1, 'boot');
+SELECT id, UPPER(msg) AS m FROM logs;
+EOF
+"$BIN" --db "$DB" --script "$TMP/script.sql" -f csv -q | grep -q "1,BOOT"
+
 echo "ALL CLUSTER-SQL TESTS PASSED!"

@@ -66,13 +66,19 @@ fn sql_eval_cond(cols: vector[string], row: vector[string], cond: WhereCond) -> 
         return sql_like_match(val, cond.val)
     if cond.op == "NOT LIKE":
         return if sql_like_match(val, cond.val) == 1: 0 else: 1
-    if cond.op == "IN":
+    if cond.op == "BETWEEN":
+        return if sql_cmp_values(val, cond.val) >= 0 and sql_cmp_values(val, cond.val2) <= 0: 1 else: 0
+    if cond.op == "IN" or cond.op == "NOT IN":
+        mut found := 0
         mut k := 0
         while k < list_size(cond.in_vals):
             if sql_cmp_values(val, cond.in_vals[(k)]) == 0:
-                return 1
+                found = 1
+                break
             k = k + 1
-        return 0
+        if cond.op == "NOT IN":
+            return if found == 1: 0 else: 1
+        return found
     cmp := sql_cmp_values(val, cond.val)
     if cond.op == "=": return if cmp == 0: 1 else: 0
     if cond.op == "!=": return if cmp != 0: 1 else: 0
@@ -156,6 +162,61 @@ fn sql_row_key(row: vector[string]) -> string:
         i = i + 1
     return k
 
+fn sql_eval_item(it: SelectItem, cols: vector[string], row: vector[string]) -> string:
+    if it.fn_name != "":
+        ci := sql_find_col(cols, it.arg)
+        v := if ci >= 0 and ci < list_size(row): row[(ci)] else: it.arg
+        if it.fn_name == "UPPER": return sql_str_upper(v)
+        if it.fn_name == "LOWER": return sql_str_lower(v)
+        if it.fn_name == "TRIM": return str_trim(v)
+        if it.fn_name == "LENGTH": return to_text(len(v))
+        if it.fn_name == "COALESCE":
+            if v != "": return v
+            ci2 := sql_find_col(cols, it.fn_arg2)
+            return if ci2 >= 0 and ci2 < list_size(row): row[(ci2)] else: it.fn_arg2
+        if it.fn_name == "ROUND":
+            if sql_is_numeric(v) == 0: return v
+            vx := sql_parse_x10k(v)
+            mut dec := 0
+            if it.fn_arg2 != "" and sql_is_numeric(it.fn_arg2) == 1:
+                dec = sql_parse_x10k(it.fn_arg2) / 10000
+            if dec <= 0:
+                half := if vx >= 0: 5000 else: -5000
+                return to_text((vx + half) / 10000)
+            if dec == 1:
+                half := if vx >= 0: 500 else: -500
+                return sql_fmt_x10k(((vx + half) / 1000) * 1000)
+            if dec == 2:
+                half := if vx >= 0: 50 else: -50
+                return sql_fmt_x10k(((vx + half) / 100) * 100)
+            return sql_fmt_x10k(vx)
+    if it.arith_op != "":
+        ci1 := sql_find_col(cols, it.expr)
+        mut lval := it.expr
+        // Extract lhs token before arith_op
+        oplen := len(it.expr) - len(it.rhs) - 1
+        lhs_name := if oplen > 0: substring(it.expr, 0, oplen) else: it.expr
+        lci := sql_find_col(cols, lhs_name)
+        lval = if lci >= 0 and lci < list_size(row): row[(lci)] else: lhs_name
+        rci := sql_find_col(cols, it.rhs)
+        rval := if rci >= 0 and rci < list_size(row): row[(rci)] else: it.rhs
+        if sql_is_numeric(lval) == 1 and sql_is_numeric(rval) == 1:
+            ax := sql_parse_x10k(lval)
+            bx := sql_parse_x10k(rval)
+            if it.arith_op == "+": return sql_fmt_x10k(ax + bx)
+            if it.arith_op == "-": return sql_fmt_x10k(ax - bx)
+            if it.arith_op == "*": return sql_fmt_x10k((ax * bx) / 10000)
+            if it.arith_op == "/":
+                if bx == 0: return ""
+                return sql_fmt_x10k((ax * 10000) / bx)
+        if it.arith_op == "+":
+            return lval + rval
+        return ""
+    ci := sql_find_col(cols, it.expr)
+    if ci >= 0 and ci < list_size(row):
+        return row[(ci)]
+    return ""
+
 fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
     if q.ok == 0:
         return ExecResult(ok=0, error=q.error, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
@@ -173,6 +234,90 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
             i = i + 1
         return ExecResult(ok=1, table=TableData(cols=["table_name", "rows"], rows=out_rows))
 
+    if q.stmt == "DESCRIBE":
+        mut err := ""
+        tbl := sql_load_source(q.from_src, db_path, err)
+        if err != "":
+            return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        drows := vector[vector[string]]()
+        nrows := list_size(tbl.rows)
+        mut c := 0
+        while c < list_size(tbl.cols):
+            mut non_null := 0
+            mut all_int := 1
+            mut all_num := 1
+            mut sample := ""
+            mut r := 0
+            while r < nrows:
+                v := if c < list_size(tbl.rows[(r)]): tbl.rows[(r)][(c)] else: ""
+                if v != "":
+                    non_null = non_null + 1
+                    if sample == "": sample = v
+                    if sql_is_numeric(v) == 0:
+                        all_int = 0
+                        all_num = 0
+                    elif str_contains(v, ".") == 1:
+                        all_int = 0
+                r = r + 1
+            mut typ := "TEXT"
+            if non_null > 0 and all_int == 1: typ = "INT"
+            elif non_null > 0 and all_num == 1: typ = "REAL"
+            list_push(drows, [tbl.cols[(c)], typ, to_text(non_null), to_text(nrows), sample])
+            c = c + 1
+        return ExecResult(ok=1, table=TableData(cols=["column", "type", "non_null", "total_rows", "sample"], rows=drows))
+
+    if q.stmt == "CTAS":
+        if db_path == "":
+            return ExecResult(ok=0, error="CREATE TABLE ... AS SELECT requires --db <file.cdb>", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        sub_q := sql_parse(q.union_sql)
+        sub_res := sql_execute(sub_q, db_path)
+        if sub_res.ok == 0:
+            return sub_res
+        names := vector[string]()
+        tables := vector[TableData]()
+        sql_cdb_load_all(db_path, names, tables)
+        target := sql_str_lower(q.table_name)
+        mut tidx := -1
+        mut i := 0
+        while i < list_size(names):
+            if sql_str_lower(names[(i)]) == target:
+                tidx = i
+                break
+            i = i + 1
+        if tidx >= 0:
+            tables[(tidx)] = sub_res.table
+        else:
+            list_push(names, q.table_name)
+            list_push(tables, sub_res.table)
+        sql_cdb_save_all(db_path, names, tables)
+        cnt := list_size(sub_res.table.rows)
+        return ExecResult(ok=1, affected=cnt, message="Created table " + q.table_name + " (" + to_text(cnt) + " rows)", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+    if q.stmt == "DROP":
+        if db_path == "":
+            return ExecResult(ok=0, error="DROP TABLE requires --db <file.cdb>", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        names := vector[string]()
+        tables := vector[TableData]()
+        sql_cdb_load_all(db_path, names, tables)
+        target := sql_str_lower(q.table_name)
+        new_names := vector[string]()
+        new_tables := vector[TableData]()
+        mut dropped := 0
+        mut i := 0
+        while i < list_size(names):
+            if sql_str_lower(names[(i)]) == target:
+                dropped = 1
+            else:
+                list_push(new_names, names[(i)])
+                list_push(new_tables, tables[(i)])
+            i = i + 1
+        if dropped == 0:
+            if q.if_exists == 1:
+                return ExecResult(ok=1, message="Table did not exist: " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+            return ExecResult(ok=0, error="Table not found: " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        sql_cdb_save_all(db_path, new_names, new_tables)
+        return ExecResult(ok=1, message="Dropped table " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
     if q.stmt == "CREATE" or q.stmt == "INSERT" or q.stmt == "UPDATE" or q.stmt == "DELETE":
         if db_path == "":
             return ExecResult(ok=0, error="DDL/DML requires --db <file.cdb>", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
@@ -184,7 +329,8 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
         mut i := 0
         while i < list_size(names):
             if sql_str_lower(names[(i)]) == target:
-                tidx = i; break
+                tidx = i
+                break
             i = i + 1
 
         if q.stmt == "CREATE":
@@ -387,6 +533,11 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
             list_push(out_cols, q.select_items[(si)].alias)
             si = si + 1
         mut gk_i := 0
+        having_cols := vector[string]()
+        si = 0
+        while si < list_size(q.select_items):
+            list_push(having_cols, q.select_items[(si)].expr)
+            si = si + 1
         while gk_i < list_size(grp_rows):
             bucket := grp_rows[(gk_i)]
             orow := vector[string]()
@@ -399,11 +550,15 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
                     ci := sql_find_col(src_tbl.cols, it.expr)
                     list_push(orow, if ci >= 0 and list_size(bucket) > 0: bucket[(0)][(ci)] else: "")
                 si = si + 1
-            list_push(out_rows, orow)
+            mut pass_h := 1
+            if list_size(q.having_conds) > 0:
+                pass_h = if sql_eval_where(out_cols, orow, q.having_conds) == 1 or sql_eval_where(having_cols, orow, q.having_conds) == 1: 1 else: 0
+            if pass_h == 1:
+                list_push(out_rows, orow)
             gk_i = gk_i + 1
     else:
-        // Projection (expand '*')
-        proj_idx := vector[int]()
+        // Projection (expand '*', evaluate scalar functions & arithmetic)
+        mut has_star_only := 1
         si = 0
         while si < list_size(q.select_items):
             it := q.select_items[(si)]
@@ -411,14 +566,14 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
                 mut ci := 0
                 while ci < list_size(src_tbl.cols):
                     list_push(out_cols, src_tbl.cols[(ci)])
-                    list_push(proj_idx, ci)
                     ci = ci + 1
             else:
-                ci := sql_find_col(src_tbl.cols, it.expr)
-                if ci < 0:
-                    return ExecResult(ok=0, error="Unknown column: " + it.expr, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+                has_star_only = 0
+                if it.fn_name == "" and it.arith_op == "":
+                    ci := sql_find_col(src_tbl.cols, it.expr)
+                    if ci < 0:
+                        return ExecResult(ok=0, error="Unknown column: " + it.expr, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
                 list_push(out_cols, it.alias)
-                list_push(proj_idx, ci)
             si = si + 1
 
         seen_keys := vector[string]()
@@ -426,10 +581,17 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
         while ri < list_size(filtered):
             src_r := filtered[(ri)]
             orow := vector[string]()
-            mut pi := 0
-            while pi < list_size(proj_idx):
-                list_push(orow, src_r[(proj_idx[(pi)])])
-                pi = pi + 1
+            si = 0
+            while si < list_size(q.select_items):
+                it := q.select_items[(si)]
+                if it.expr == "*":
+                    mut ci := 0
+                    while ci < list_size(src_tbl.cols):
+                        list_push(orow, if ci < list_size(src_r): src_r[(ci)] else: "")
+                        ci = ci + 1
+                else:
+                    list_push(orow, sql_eval_item(it, src_tbl.cols, src_r))
+                si = si + 1
             if q.distinct == 1:
                 rk := sql_row_key(orow)
                 mut dup := 0
@@ -446,26 +608,67 @@ fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
                 list_push(out_rows, orow)
             ri = ri + 1
 
-    // ORDER BY (supports column name or 1-based column index)
-    if q.order_col != "":
-        mut o_idx := sql_find_col(out_cols, q.order_col)
-        if o_idx < 0 and sql_is_numeric(q.order_col) == 1:
-            p1 := sql_parse_x10k(q.order_col) / 10000 - 1
-            if p1 >= 0 and p1 < list_size(out_cols):
-                o_idx = p1
-        if o_idx >= 0:
-            nrows := list_size(out_rows)
-            mut a := 0
-            while a < nrows:
-                mut b := a + 1
-                while b < nrows:
-                    cmp := sql_cmp_values(out_rows[(a)][(o_idx)], out_rows[(b)][(o_idx)])
-                    if (q.order_desc == 0 and cmp > 0) or (q.order_desc == 1 and cmp < 0):
-                        tmp := out_rows[(a)]
-                        out_rows[(a)] = out_rows[(b)]
-                        out_rows[(b)] = tmp
-                    b = b + 1
-                a = a + 1
+    // UNION / UNION ALL
+    if q.union_mode != "" and q.union_sql != "":
+        uq := sql_parse(q.union_sql)
+        ures := sql_execute(uq, db_path)
+        if ures.ok == 0:
+            return ures
+        mut ui := 0
+        while ui < list_size(ures.table.rows):
+            urow := ures.table.rows[(ui)]
+            if q.union_mode == "DISTINCT":
+                uk := sql_row_key(urow)
+                mut dup := 0
+                mut ok_i := 0
+                while ok_i < list_size(out_rows):
+                    if sql_row_key(out_rows[(ok_i)]) == uk:
+                        dup = 1
+                        break
+                    ok_i = ok_i + 1
+                if dup == 0:
+                    list_push(out_rows, urow)
+            else:
+                list_push(out_rows, urow)
+            ui = ui + 1
+
+    // Multi-column ORDER BY (supports column names or 1-based column indices)
+    n_ord := list_size(q.order_cols)
+    if n_ord > 0:
+        ord_idxs := vector[int]()
+        mut oi := 0
+        while oi < n_ord:
+            oc := q.order_cols[(oi)]
+            mut o_idx := sql_find_col(out_cols, oc)
+            if o_idx < 0 and sql_is_numeric(oc) == 1:
+                p1 := sql_parse_x10k(oc) / 10000 - 1
+                if p1 >= 0 and p1 < list_size(out_cols):
+                    o_idx = p1
+            list_push(ord_idxs, o_idx)
+            oi = oi + 1
+        nrows := list_size(out_rows)
+        mut a := 0
+        while a < nrows:
+            mut b := a + 1
+            while b < nrows:
+                mut swap := 0
+                oi = 0
+                while oi < n_ord:
+                    idx := ord_idxs[(oi)]
+                    if idx >= 0:
+                        cmp := sql_cmp_values(out_rows[(a)][(idx)], out_rows[(b)][(idx)])
+                        if cmp != 0:
+                            desc := q.order_descs[(oi)]
+                            if (desc == 0 and cmp > 0) or (desc == 1 and cmp < 0):
+                                swap = 1
+                            break
+                    oi = oi + 1
+                if swap == 1:
+                    tmp := out_rows[(a)]
+                    out_rows[(a)] = out_rows[(b)]
+                    out_rows[(b)] = tmp
+                b = b + 1
+            a = a + 1
 
     // OFFSET + LIMIT
     if q.offset_n > 0 or q.limit_n >= 0:

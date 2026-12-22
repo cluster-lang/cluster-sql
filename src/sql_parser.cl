@@ -12,18 +12,23 @@ model SqlTok:
 model SelectItem:
     expr: string := ""
     alias: string := ""
-    agg: string := ""    // "", "COUNT", "SUM", "AVG", "MIN", "MAX"
+    agg: string := ""     // "", "COUNT", "SUM", "AVG", "MIN", "MAX"
     arg: string := ""
+    fn_name: string := "" // "", "UPPER", "LOWER", "LENGTH", "TRIM", "ROUND", "COALESCE"
+    fn_arg2: string := ""
+    arith_op: string := "" // "", "+", "-", "*", "/"
+    rhs: string := ""
 
 model WhereCond:
     col: string := ""
-    op: string := "="    // =, !=, <, <=, >, >=, LIKE, NOT LIKE, IN, IS NULL, IS NOT NULL
+    op: string := "="    // =, !=, <, <=, >, >=, LIKE, NOT LIKE, IN, NOT IN, BETWEEN, IS NULL, IS NOT NULL
     val: string := ""
+    val2: string := ""
     in_vals: vector[string]
     joiner: string := "AND"  // AND / OR linking from previous condition
 
 model SqlQuery:
-    stmt: string := "SELECT"   // SELECT, CREATE, INSERT, UPDATE, DELETE, SHOW
+    stmt: string := "SELECT"   // SELECT, CREATE, CTAS, DROP, INSERT, UPDATE, DELETE, SHOW, DESCRIBE
     distinct: int := 0
     select_items: vector[SelectItem]
     from_src: string := ""
@@ -35,12 +40,16 @@ model SqlQuery:
     join_right_col: string := ""
     where_conds: vector[WhereCond]
     group_cols: vector[string]
-    order_col: string := ""
-    order_desc: int := 0
+    having_conds: vector[WhereCond]
+    order_cols: vector[string]
+    order_descs: vector[int]
     limit_n: int := -1
     offset_n: int := 0
+    union_mode: string := ""   // "", "ALL", "DISTINCT"
+    union_sql: string := ""
     // DDL/DML fields
     table_name: string := ""
+    if_exists: int := 0
     col_defs: vector[string]
     insert_cols: vector[string]
     insert_vals: vector[string]
@@ -48,6 +57,36 @@ model SqlQuery:
     set_vals: vector[string]
     ok: int := 1
     error: string := ""
+
+fn sql_split_statements(sql: string) -> vector[string]:
+    out := vector[string]()
+    n := len(sql)
+    mut start := 0
+    mut i := 0
+    mut in_q := 0
+    mut q_ch := 0
+    while i < n:
+        c := byte_at(sql, i)
+        if in_q == 1:
+            if c == 92 and i + 1 < n:
+                i = i + 2
+                continue
+            if c == q_ch:
+                in_q = 0
+        else:
+            if c == 39 or c == 34 or c == 96:
+                in_q = 1
+                q_ch = c
+            elif c == 59:
+                part := str_trim(substring(sql, start, i - start))
+                if part != "":
+                    list_push(out, part)
+                start = i + 1
+        i = i + 1
+    tail := str_trim(substring(sql, start, n - start))
+    if tail != "":
+        list_push(out, tail)
+    return out
 
 fn sql_tokenize(sql: string) -> vector[SqlTok]:
     toks := vector[SqlTok]()
@@ -97,8 +136,12 @@ fn sql_tokenize(sql: string) -> vector[SqlTok]:
                 list_push(toks, SqlTok(kind=4, text=substring(sql, i, 2)))
                 i = i + 2
                 continue
-        // Single-char symbols: , ( ) = < > ; *
-        if c == 44 or c == 40 or c == 41 or c == 61 or c == 60 or c == 62 or c == 59 or c == 42:
+        // Single-char symbols: , ( ) = < > ; * + (and standalone - or /)
+        if c == 44 or c == 40 or c == 41 or c == 61 or c == 60 or c == 62 or c == 59 or c == 42 or c == 43:
+            list_push(toks, SqlTok(kind=4, text=substring(sql, i, 1)))
+            i = i + 1
+            continue
+        if (c == 45 or c == 47) and (i == 0 or byte_at(sql, i - 1) <= 32) and (i + 1 >= n or byte_at(sql, i + 1) <= 32):
             list_push(toks, SqlTok(kind=4, text=substring(sql, i, 1)))
             i = i + 1
             continue
@@ -129,11 +172,11 @@ fn sql_is_clause_kw(t: SqlTok) -> int:
     if t.kind != 1:
         return 0
     u := sql_str_upper(t.text)
-    if u == "FROM" or u == "WHERE" or u == "GROUP" or u == "ORDER" or u == "LIMIT" or u == "OFFSET" or u == "INNER" or u == "LEFT" or u == "JOIN" or u == "ON" or u == "SET" or u == "VALUES":
+    if u == "FROM" or u == "WHERE" or u == "GROUP" or u == "HAVING" or u == "ORDER" or u == "LIMIT" or u == "OFFSET" or u == "INNER" or u == "LEFT" or u == "JOIN" or u == "ON" or u == "SET" or u == "VALUES" or u == "UNION":
         return 1
     return 0
 
-fn sql_parse_where_clause(toks: vector[SqlTok], &pos: int, &q: SqlQuery):
+fn sql_parse_cond_list(toks: vector[SqlTok], &pos: int, &conds: vector[WhereCond], &err: string):
     nt := list_size(toks)
     mut cur_joiner := "AND"
     while pos < nt:
@@ -147,10 +190,16 @@ fn sql_parse_where_clause(toks: vector[SqlTok], &pos: int, &q: SqlQuery):
             cur_joiner = "OR"
             pos = pos + 1
             continue
-        col := toks[(pos)].text
+        mut col := toks[(pos)].text
         pos = pos + 1
+        if pos + 2 < nt and toks[(pos)].text == "(":
+            col = col + "(" + toks[(pos + 1)].text + ")"
+            pos = pos + 2
+            if pos < nt and toks[(pos)].text == ")":
+                pos = pos + 1
         if pos >= nt:
-            q.ok = 0; q.error = "Incomplete WHERE condition for: " + col; return
+            err = "Incomplete condition for: " + col
+            return
         mut cond := WhereCond(col=col, in_vals=vector[string](), joiner=cur_joiner)
         if sql_tok_kw(toks[(pos)], "IS") == 1:
             pos = pos + 1
@@ -163,17 +212,45 @@ fn sql_parse_where_clause(toks: vector[SqlTok], &pos: int, &q: SqlQuery):
                 if pos < nt and sql_tok_kw(toks[(pos)], "NULL") == 1:
                     pos = pos + 1
                 cond.op = "IS NULL"
+        elif sql_tok_kw(toks[(pos)], "BETWEEN") == 1:
+            pos = pos + 1
+            if pos >= nt:
+                err = "Missing lower bound after BETWEEN"
+                return
+            cond.val = toks[(pos)].text
+            pos = pos + 1
+            if pos < nt and sql_tok_kw(toks[(pos)], "AND") == 1:
+                pos = pos + 1
+            if pos >= nt:
+                err = "Missing upper bound after BETWEEN ... AND"
+                return
+            cond.val2 = toks[(pos)].text
+            cond.op = "BETWEEN"
+            pos = pos + 1
         elif sql_tok_kw(toks[(pos)], "NOT") == 1 and pos + 1 < nt and sql_tok_kw(toks[(pos + 1)], "LIKE") == 1:
             pos = pos + 2
             if pos >= nt:
-                q.ok = 0; q.error = "Missing pattern after NOT LIKE"; return
+                err = "Missing pattern after NOT LIKE"
+                return
             cond.op = "NOT LIKE"
             cond.val = toks[(pos)].text
             pos = pos + 1
+        elif sql_tok_kw(toks[(pos)], "NOT") == 1 and pos + 1 < nt and sql_tok_kw(toks[(pos + 1)], "IN") == 1:
+            pos = pos + 2
+            if pos < nt and toks[(pos)].text == "(":
+                pos = pos + 1
+                while pos < nt and toks[(pos)].text != ")":
+                    if toks[(pos)].text != ",":
+                        list_push(cond.in_vals, toks[(pos)].text)
+                    pos = pos + 1
+                if pos < nt and toks[(pos)].text == ")":
+                    pos = pos + 1
+            cond.op = "NOT IN"
         elif sql_tok_kw(toks[(pos)], "LIKE") == 1:
             pos = pos + 1
             if pos >= nt:
-                q.ok = 0; q.error = "Missing pattern after LIKE"; return
+                err = "Missing pattern after LIKE"
+                return
             cond.op = "LIKE"
             cond.val = toks[(pos)].text
             pos = pos + 1
@@ -192,18 +269,29 @@ fn sql_parse_where_clause(toks: vector[SqlTok], &pos: int, &q: SqlQuery):
             op := toks[(pos)].text
             pos = pos + 1
             if pos >= nt:
-                q.ok = 0; q.error = "Missing value after operator " + op; return
+                err = "Missing value after operator " + op
+                return
             cond.op = if op == "<>": "!=" else: op
             cond.val = toks[(pos)].text
             pos = pos + 1
-        list_push(q.where_conds, cond)
+        list_push(conds, cond)
         cur_joiner = "AND"
+
+fn sql_parse_where_clause(toks: vector[SqlTok], &pos: int, &q: SqlQuery):
+    mut err := ""
+    sql_parse_cond_list(toks, pos, q.where_conds, err)
+    if err != "":
+        q.ok = 0
+        q.error = err
 
 fn sql_parse(sql: string) -> SqlQuery:
     mut q := SqlQuery(
         select_items=vector[SelectItem](),
         where_conds=vector[WhereCond](),
         group_cols=vector[string](),
+        having_conds=vector[WhereCond](),
+        order_cols=vector[string](),
+        order_descs=vector[int](),
         col_defs=vector[string](),
         insert_cols=vector[string](),
         insert_vals=vector[string](),
@@ -220,6 +308,29 @@ fn sql_parse(sql: string) -> SqlQuery:
         q.stmt = "SHOW"
         return q
 
+    if sql_tok_kw(toks[(0)], "DESCRIBE") == 1 or sql_tok_kw(toks[(0)], "DESC") == 1:
+        q.stmt = "DESCRIBE"
+        if nt < 2:
+            q.ok = 0
+            q.error = "Expected file or table name after DESCRIBE"
+            return q
+        q.from_src = toks[(1)].text
+        return q
+
+    if sql_tok_kw(toks[(0)], "DROP") == 1:
+        q.stmt = "DROP"
+        pos = 1
+        if pos < nt and sql_tok_kw(toks[(pos)], "TABLE") == 1: pos = pos + 1
+        if pos + 1 < nt and sql_tok_kw(toks[(pos)], "IF") == 1 and sql_tok_kw(toks[(pos + 1)], "EXISTS") == 1:
+            q.if_exists = 1
+            pos = pos + 2
+        if pos >= nt:
+            q.ok = 0
+            q.error = "Expected table name after DROP TABLE"
+            return q
+        q.table_name = toks[(pos)].text
+        return q
+
     if sql_tok_kw(toks[(0)], "CREATE") == 1:
         q.stmt = "CREATE"
         pos = 1
@@ -230,6 +341,22 @@ fn sql_parse(sql: string) -> SqlQuery:
             return q
         q.table_name = toks[(pos)].text
         pos = pos + 1
+        if pos < nt and sql_tok_kw(toks[(pos)], "AS") == 1:
+            q.stmt = "CTAS"
+            up := sql_str_upper(sql)
+            mut s_idx := -1
+            mut k := 0
+            while k + 6 <= len(up):
+                if substring(up, k, 6) == "SELECT":
+                    s_idx = k
+                    break
+                k = k + 1
+            if s_idx < 0:
+                q.ok = 0
+                q.error = "Expected SELECT after CREATE TABLE ... AS"
+                return q
+            q.union_sql = substring(sql, s_idx, len(sql) - s_idx)
+            return q
         if pos < nt and toks[(pos)].text == "(":
             pos = pos + 1
             while pos < nt and toks[(pos)].text != ")":
@@ -340,10 +467,31 @@ fn sql_parse(sql: string) -> SqlQuery:
                 pos = pos + 1
             item.expr = u + "(" + item.arg + ")"
             item.alias = item.expr
+        elif (u == "UPPER" or u == "LOWER" or u == "LENGTH" or u == "TRIM" or u == "ROUND" or u == "COALESCE") and pos + 1 < nt and toks[(pos + 1)].text == "(":
+            item.fn_name = u
+            pos = pos + 2
+            if pos < nt:
+                item.arg = toks[(pos)].text
+                pos = pos + 1
+            if pos < nt and toks[(pos)].text == ",":
+                pos = pos + 1
+                if pos < nt:
+                    item.fn_arg2 = toks[(pos)].text
+                    pos = pos + 1
+            if pos < nt and toks[(pos)].text == ")":
+                pos = pos + 1
+            item.expr = u + "(" + item.arg + ")"
+            item.alias = item.expr
         else:
             item.expr = toks[(pos)].text
             item.alias = item.expr
             pos = pos + 1
+            if pos + 1 < nt and (toks[(pos)].text == "+" or toks[(pos)].text == "-" or toks[(pos)].text == "*" or toks[(pos)].text == "/"):
+                item.arith_op = toks[(pos)].text
+                item.rhs = toks[(pos + 1)].text
+                item.expr = item.expr + item.arith_op + item.rhs
+                item.alias = item.expr
+                pos = pos + 2
         if pos < nt and sql_tok_kw(toks[(pos)], "AS") == 1 and pos + 1 < nt:
             item.alias = toks[(pos + 1)].text
             pos = pos + 2
@@ -392,7 +540,7 @@ fn sql_parse(sql: string) -> SqlQuery:
                 q.join_right_col = toks[(pos + 2)].text
                 pos = pos + 3
 
-    // Optional WHERE, GROUP BY, ORDER BY, LIMIT, OFFSET in standard order
+    // Optional WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET, UNION in standard order
     while pos < nt and toks[(pos)].text != ";":
         if sql_tok_kw(toks[(pos)], "WHERE") == 1:
             pos = pos + 1
@@ -405,16 +553,49 @@ fn sql_parse(sql: string) -> SqlQuery:
                 if toks[(pos)].text != ",":
                     list_push(q.group_cols, toks[(pos)].text)
                 pos = pos + 1
+        elif sql_tok_kw(toks[(pos)], "HAVING") == 1:
+            pos = pos + 1
+            mut herr := ""
+            sql_parse_cond_list(toks, pos, q.having_conds, herr)
+            if herr != "":
+                q.ok = 0
+                q.error = herr
+                return q
         elif sql_tok_kw(toks[(pos)], "ORDER") == 1:
             pos = pos + 1
             if pos < nt and sql_tok_kw(toks[(pos)], "BY") == 1: pos = pos + 1
-            if pos < nt:
-                q.order_col = toks[(pos)].text
+            while pos < nt and sql_is_clause_kw(toks[(pos)]) == 0 and toks[(pos)].text != ";":
+                if toks[(pos)].text == ",":
+                    pos = pos + 1
+                    continue
+                ocol := toks[(pos)].text
+                mut odesc := 0
                 pos = pos + 1
-            if pos < nt and (sql_tok_kw(toks[(pos)], "DESC") == 1 or sql_tok_kw(toks[(pos)], "ASC") == 1):
-                if sql_tok_kw(toks[(pos)], "DESC") == 1:
-                    q.order_desc = 1
-                pos = pos + 1
+                if pos < nt and (sql_tok_kw(toks[(pos)], "DESC") == 1 or sql_tok_kw(toks[(pos)], "ASC") == 1):
+                    if sql_tok_kw(toks[(pos)], "DESC") == 1:
+                        odesc = 1
+                    pos = pos + 1
+                list_push(q.order_cols, ocol)
+                list_push(q.order_descs, odesc)
+        elif sql_tok_kw(toks[(pos)], "UNION") == 1:
+            pos = pos + 1
+            q.union_mode = "DISTINCT"
+            if pos < nt and sql_tok_kw(toks[(pos)], "ALL") == 1:
+                q.union_mode = "ALL"
+            up := sql_str_upper(sql)
+            mut u_idx := -1
+            mut k := 0
+            while k + 5 <= len(up):
+                if substring(up, k, 5) == "UNION":
+                    u_idx = k + 5
+                    break
+                k = k + 1
+            if u_idx >= 0:
+                mut rhs_s := str_trim(substring(sql, u_idx, len(sql) - u_idx))
+                if sql_starts_with_ci(rhs_s, "ALL") == 1:
+                    rhs_s = str_trim(substring(rhs_s, 3, len(rhs_s) - 3))
+                q.union_sql = rhs_s
+            break
         elif sql_tok_kw(toks[(pos)], "LIMIT") == 1:
             pos = pos + 1
             if pos < nt:
