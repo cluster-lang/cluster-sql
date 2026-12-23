@@ -12,6 +12,9 @@ extern fn fclose(fp: ptr) -> int
 model TableData:
     cols: vector[string]
     rows: vector[vector[string]]
+    pk_col: string := ""
+    auto_inc: int := 0
+    next_ai: int := 1
 
 fn sql_str_lower(s: string) -> string:
     n := len(s)
@@ -529,6 +532,11 @@ fn sql_cdb_parse_text(raw: string, &names: vector[string], &tables: vector[Table
             cur_idx = list_size(names) - 1
         elif str_starts_with(ln, "@COLS ") == 1 and cur_idx >= 0:
             tables[(cur_idx)].cols = sql_split_tab_cells(substring(ln, 6, len(ln) - 6))
+        elif str_starts_with(ln, "@PK ") == 1 and cur_idx >= 0:
+            tables[(cur_idx)].pk_col = str_trim(substring(ln, 4, len(ln) - 4))
+        elif str_starts_with(ln, "@AI ") == 1 and cur_idx >= 0:
+            tables[(cur_idx)].auto_inc = 1
+            tables[(cur_idx)].next_ai = sql_parse_x10k(str_trim(substring(ln, 4, len(ln) - 4))) / 10000
         elif str_starts_with(ln, "@ROW ") == 1 and cur_idx >= 0:
             row := sql_split_tab_cells(substring(ln, 5, len(ln) - 5))
             list_push(tables[(cur_idx)].rows, row)
@@ -609,6 +617,10 @@ fn sql_cdb_serialize(names: vector[string], tables: vector[TableData]) -> string
             strbuf_push(sb, sql_escape_cell(tbl.cols[(ci)]))
             ci = ci + 1
         strbuf_push_char(sb, 10)
+        if tbl.pk_col != "":
+            strbuf_push(sb, "@PK " + tbl.pk_col + "\n")
+        if tbl.auto_inc == 1:
+            strbuf_push(sb, "@AI " + to_text(tbl.next_ai) + "\n")
         mut ri := 0
         while ri < list_size(tbl.rows):
             strbuf_push(sb, "@ROW ")
@@ -666,3 +678,134 @@ fn sql_cdb_read_table_sec(db_path: string, pass: string, table_name: string, &er
 
 fn sql_cdb_read_table(db_path: string, table_name: string, &err: string) -> TableData:
     return sql_cdb_read_table_sec(db_path, "", table_name, err)
+
+// --- AI / Vector / JSON Helpers ---
+fn sql_isqrt(n: int) -> int:
+    if n <= 0:
+        return 0
+    mut x := n
+    mut y := (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + n / x) / 2
+    return x
+
+fn sql_parse_vec_x10k(s: string) -> vector[int]:
+    out := vector[int]()
+    n := len(s)
+    mut i := 0
+    while i < n:
+        c := byte_at(s, i)
+        if c == 91 or c == 93 or c == 44 or c <= 32:
+            i = i + 1
+            continue
+        s0 := i
+        while i < n and byte_at(s, i) != 44 and byte_at(s, i) != 93 and byte_at(s, i) > 32:
+            i = i + 1
+        tok := substring(s, s0, i - s0)
+        if sql_is_numeric(tok) == 1:
+            list_push(out, sql_parse_x10k(tok))
+    return out
+
+fn sql_dot_prod(a_s: string, b_s: string) -> string:
+    a := sql_parse_vec_x10k(a_s)
+    b := sql_parse_vec_x10k(b_s)
+    n := if list_size(a) < list_size(b): list_size(a) else: list_size(b)
+    if n == 0:
+        return "0"
+    mut sum := 0
+    mut i := 0
+    while i < n:
+        sum = sum + (a[(i)] * b[(i)]) / 10000
+        i = i + 1
+    return sql_fmt_x10k(sum)
+
+fn sql_l2_dist(a_s: string, b_s: string) -> string:
+    a := sql_parse_vec_x10k(a_s)
+    b := sql_parse_vec_x10k(b_s)
+    n := if list_size(a) < list_size(b): list_size(a) else: list_size(b)
+    if n == 0:
+        return "0"
+    mut sum_sq := 0
+    mut i := 0
+    while i < n:
+        d := (a[(i)] - b[(i)]) / 100
+        sum_sq = sum_sq + d * d
+        i = i + 1
+    // sum_sq is scaled by 100^2 = 10000; isqrt(sum_sq * 10000) is scaled by 10000
+    return sql_fmt_x10k(sql_isqrt(sum_sq * 10000))
+
+fn sql_cosine_sim(a_s: string, b_s: string) -> string:
+    a := sql_parse_vec_x10k(a_s)
+    b := sql_parse_vec_x10k(b_s)
+    n := if list_size(a) < list_size(b): list_size(a) else: list_size(b)
+    if n == 0:
+        return "0"
+    mut dot := 0
+    mut na := 0
+    mut nb := 0
+    mut i := 0
+    while i < n:
+        va := a[(i)] / 10
+        vb := b[(i)] / 10
+        dot = dot + va * vb
+        na = na + va * va
+        nb = nb + vb * vb
+        i = i + 1
+    denom := sql_isqrt(na) * sql_isqrt(nb)
+    if denom <= 0:
+        return "0"
+    return sql_fmt_x10k((dot * 10000) / denom)
+
+fn sql_token_count(s: string) -> int:
+    n := len(s)
+    if n == 0:
+        return 0
+    mut words := 0
+    mut in_w := 0
+    mut i := 0
+    while i < n:
+        c := byte_at(s, i)
+        if c <= 32:
+            in_w = 0
+        else:
+            if in_w == 0:
+                words = words + 1
+                in_w = 1
+        i = i + 1
+    by_char := (n + 3) / 4
+    by_word := (words * 13 + 9) / 10
+    return if by_word > by_char: by_word else: by_char
+
+fn sql_json_extract(json_str: string, path: string) -> string:
+    mut p := str_trim(path)
+    if str_starts_with(p, "$.") == 1:
+        p = substring(p, 2, len(p) - 2)
+    elif str_starts_with(p, "$") == 1:
+        p = substring(p, 1, len(p) - 1)
+    if p == "":
+        return json_str
+    // Traverse dot-separated keys (e.g. user.city)
+    mut cur := json_str
+    mut start := 0
+    mut i := 0
+    while i <= len(p):
+        if i == len(p) or byte_at(p, i) == 46:
+            key := substring(p, start, i - start)
+            start = i + 1
+            if key != "":
+                ks := vector[string]()
+                vs := vector[string]()
+                sql_parse_json_obj(cur, ks, vs)
+                mut found := ""
+                mut k := 0
+                while k < list_size(ks):
+                    if ks[(k)] == key:
+                        found = vs[(k)]
+                        break
+                    k = k + 1
+                if found == "":
+                    return ""
+                cur = found
+        i = i + 1
+    return cur

@@ -12,9 +12,9 @@ model SqlTok:
 model SelectItem:
     expr: string := ""
     alias: string := ""
-    agg: string := ""     // "", "COUNT", "SUM", "AVG", "MIN", "MAX"
+    agg: string := ""     // "", "COUNT", "COUNT_DISTINCT", "SUM", "AVG", "MIN", "MAX"
     arg: string := ""
-    fn_name: string := "" // "", "UPPER", "LOWER", "LENGTH", "TRIM", "ROUND", "COALESCE", "CONCAT", "SUBSTR", "REPLACE", "ABS", "NOW", "TODAY"
+    fn_name: string := "" // "", "UPPER", "LOWER", "LENGTH", "TRIM", "ROUND", "COALESCE", "IFNULL", "CONCAT", "SUBSTR", "REPLACE", "ABS", "NOW", "TODAY", "CAST", "COSINE_SIM", "DOT", "L2_DIST", "TOKEN_COUNT", "JSON_EXTRACT"
     fn_arg2: string := ""
     fn_arg3: string := ""
     arith_op: string := "" // "", "+", "-", "*", "/"
@@ -33,10 +33,11 @@ model WhereCond:
     val: string := ""
     val2: string := ""
     in_vals: vector[string]
+    subquery_sql: string := ""
     joiner: string := "AND"  // AND / OR linking from previous condition
 
 model SqlQuery:
-    stmt: string := "SELECT"   // SELECT, CREATE, CTAS, DROP, CREATE_DB, DROP_DB, USE_DB, SHOW_DBS, ENCRYPT_DB, UNLOCK_DB, DECRYPT_DB, ALTER_ADD, COPY, EXPLAIN, INSERT, UPDATE, DELETE, SHOW, DESCRIBE
+    stmt: string := "SELECT"   // SELECT, CREATE, CTAS, DROP, CREATE_DB, DROP_DB, USE_DB, SHOW_DBS, ENCRYPT_DB, UNLOCK_DB, DECRYPT_DB, BEGIN_TX, COMMIT_TX, ROLLBACK_TX, INSERT_SELECT, ALTER_ADD, COPY, EXPLAIN, INSERT, UPDATE, DELETE, SHOW, DESCRIBE
     distinct: int := 0
     select_items: vector[SelectItem]
     from_src: string := ""
@@ -58,6 +59,8 @@ model SqlQuery:
     // DDL/DML fields
     table_name: string := ""
     if_exists: int := 0
+    pk_col: string := ""
+    auto_inc: int := 0
     col_defs: vector[string]
     insert_cols: vector[string]
     insert_vals: vector[string]
@@ -247,12 +250,28 @@ fn sql_parse_cond_list(toks: vector[SqlTok], &pos: int, &conds: vector[WhereCond
             pos = pos + 2
             if pos < nt and toks[(pos)].text == "(":
                 pos = pos + 1
-                while pos < nt and toks[(pos)].text != ")":
-                    if toks[(pos)].text != ",":
-                        list_push(cond.in_vals, toks[(pos)].text)
-                    pos = pos + 1
-                if pos < nt and toks[(pos)].text == ")":
-                    pos = pos + 1
+                if pos < nt and sql_tok_kw(toks[(pos)], "SELECT") == 1:
+                    mut sub := ""
+                    mut depth := 1
+                    while pos < nt and depth > 0:
+                        if toks[(pos)].text == "(": depth = depth + 1
+                        elif toks[(pos)].text == ")":
+                            depth = depth - 1
+                            if depth == 0:
+                                pos = pos + 1
+                                break
+                        if sub != "": sub = sub + " "
+                        if toks[(pos)].kind == 2: sub = sub + "'" + toks[(pos)].text + "'"
+                        else: sub = sub + toks[(pos)].text
+                        pos = pos + 1
+                    cond.subquery_sql = sub
+                else:
+                    while pos < nt and toks[(pos)].text != ")":
+                        if toks[(pos)].text != ",":
+                            list_push(cond.in_vals, toks[(pos)].text)
+                        pos = pos + 1
+                    if pos < nt and toks[(pos)].text == ")":
+                        pos = pos + 1
             cond.op = "NOT IN"
         elif sql_tok_kw(toks[(pos)], "LIKE") == 1:
             pos = pos + 1
@@ -266,12 +285,28 @@ fn sql_parse_cond_list(toks: vector[SqlTok], &pos: int, &conds: vector[WhereCond
             pos = pos + 1
             if pos < nt and toks[(pos)].text == "(":
                 pos = pos + 1
-                while pos < nt and toks[(pos)].text != ")":
-                    if toks[(pos)].text != ",":
-                        list_push(cond.in_vals, toks[(pos)].text)
-                    pos = pos + 1
-                if pos < nt and toks[(pos)].text == ")":
-                    pos = pos + 1
+                if pos < nt and sql_tok_kw(toks[(pos)], "SELECT") == 1:
+                    mut sub := ""
+                    mut depth := 1
+                    while pos < nt and depth > 0:
+                        if toks[(pos)].text == "(": depth = depth + 1
+                        elif toks[(pos)].text == ")":
+                            depth = depth - 1
+                            if depth == 0:
+                                pos = pos + 1
+                                break
+                        if sub != "": sub = sub + " "
+                        if toks[(pos)].kind == 2: sub = sub + "'" + toks[(pos)].text + "'"
+                        else: sub = sub + toks[(pos)].text
+                        pos = pos + 1
+                    cond.subquery_sql = sub
+                else:
+                    while pos < nt and toks[(pos)].text != ")":
+                        if toks[(pos)].text != ",":
+                            list_push(cond.in_vals, toks[(pos)].text)
+                        pos = pos + 1
+                    if pos < nt and toks[(pos)].text == ")":
+                        pos = pos + 1
             cond.op = "IN"
         else:
             op := toks[(pos)].text
@@ -309,7 +344,9 @@ fn sql_parse(sql: string) -> SqlQuery:
     toks := sql_tokenize(sql)
     nt := list_size(toks)
     if nt == 0:
-        q.ok = 0; q.error = "Empty SQL query"; return q
+        q.ok = 0
+        q.error = "Empty SQL query"
+        return q
 
     mut pos := 0
     if sql_tok_kw(toks[(0)], "SHOW") == 1:
@@ -317,6 +354,16 @@ fn sql_parse(sql: string) -> SqlQuery:
             q.stmt = "SHOW_DBS"
             return q
         q.stmt = "SHOW"
+        return q
+
+    if sql_tok_kw(toks[(0)], "BEGIN") == 1:
+        q.stmt = "BEGIN_TX"
+        return q
+    if sql_tok_kw(toks[(0)], "COMMIT") == 1:
+        q.stmt = "COMMIT_TX"
+        return q
+    if sql_tok_kw(toks[(0)], "ROLLBACK") == 1:
+        q.stmt = "ROLLBACK_TX"
         return q
 
     if sql_tok_kw(toks[(0)], "USE") == 1:
@@ -408,13 +455,17 @@ fn sql_parse(sql: string) -> SqlQuery:
         pos = 1
         if pos < nt and sql_tok_kw(toks[(pos)], "TABLE") == 1: pos = pos + 1
         if pos >= nt:
-            q.ok = 0; q.error = "Expected table name after ALTER TABLE"; return q
+            q.ok = 0
+            q.error = "Expected table name after ALTER TABLE"
+            return q
         q.table_name = toks[(pos)].text
         pos = pos + 1
         if pos < nt and sql_tok_kw(toks[(pos)], "ADD") == 1: pos = pos + 1
         if pos < nt and sql_tok_kw(toks[(pos)], "COLUMN") == 1: pos = pos + 1
         if pos >= nt:
-            q.ok = 0; q.error = "Expected column name in ALTER TABLE ADD COLUMN"; return q
+            q.ok = 0
+            q.error = "Expected column name in ALTER TABLE ADD COLUMN"
+            return q
         list_push(q.col_defs, toks[(pos)].text)
         return q
 
@@ -489,8 +540,13 @@ fn sql_parse(sql: string) -> SqlQuery:
                     cname := toks[(pos)].text
                     list_push(q.col_defs, cname)
                     pos = pos + 1
-                    // Skip optional type tokens (TEXT, INT, REAL, etc.) until ',' or ')'
                     while pos < nt and toks[(pos)].text != "," and toks[(pos)].text != ")":
+                        kw_c := sql_str_upper(toks[(pos)].text)
+                        if kw_c == "PRIMARY":
+                            q.pk_col = cname
+                        elif kw_c == "AUTO_INCREMENT" or kw_c == "AUTOINCREMENT":
+                            q.auto_inc = 1
+                            if q.pk_col == "": q.pk_col = cname
                         pos = pos + 1
                 else:
                     pos = pos + 1
@@ -513,6 +569,19 @@ fn sql_parse(sql: string) -> SqlQuery:
                     list_push(q.insert_cols, toks[(pos)].text)
                 pos = pos + 1
             if pos < nt: pos = pos + 1
+        if pos < nt and sql_tok_kw(toks[(pos)], "SELECT") == 1:
+            q.stmt = "INSERT_SELECT"
+            up := sql_str_upper(sql)
+            mut s_idx := -1
+            mut k := 0
+            while k + 6 <= len(up):
+                if substring(up, k, 6) == "SELECT":
+                    s_idx = k
+                    break
+                k = k + 1
+            if s_idx >= 0:
+                q.union_sql = substring(sql, s_idx, len(sql) - s_idx)
+            return q
         if pos < nt and sql_tok_kw(toks[(pos)], "VALUES") == 1: pos = pos + 1
         if pos < nt and toks[(pos)].text == "(":
             pos = pos + 1
@@ -567,7 +636,9 @@ fn sql_parse(sql: string) -> SqlQuery:
         return q
 
     if sql_tok_kw(toks[(0)], "SELECT") == 0:
-        q.ok = 0; q.error = "Unsupported SQL statement: " + toks[(0)].text; return q
+        q.ok = 0
+        q.error = "Unsupported SQL statement: " + toks[(0)].text
+        return q
 
     q.stmt = "SELECT"
     pos = 1
@@ -585,6 +656,9 @@ fn sql_parse(sql: string) -> SqlQuery:
         if (u == "COUNT" or u == "SUM" or u == "AVG" or u == "MIN" or u == "MAX") and pos + 1 < nt and toks[(pos + 1)].text == "(":
             item.agg = u
             pos = pos + 2
+            if u == "COUNT" and pos < nt and sql_tok_kw(toks[(pos)], "DISTINCT") == 1:
+                item.agg = "COUNT_DISTINCT"
+                pos = pos + 1
             if pos < nt:
                 item.arg = toks[(pos)].text
                 pos = pos + 1
@@ -592,12 +666,17 @@ fn sql_parse(sql: string) -> SqlQuery:
                 pos = pos + 1
             item.expr = u + "(" + item.arg + ")"
             item.alias = item.expr
-        elif (u == "UPPER" or u == "LOWER" or u == "LENGTH" or u == "TRIM" or u == "ROUND" or u == "COALESCE" or u == "CONCAT" or u == "SUBSTR" or u == "REPLACE" or u == "ABS" or u == "NOW" or u == "TODAY") and pos + 1 < nt and toks[(pos + 1)].text == "(":
+        elif (u == "UPPER" or u == "LOWER" or u == "LENGTH" or u == "TRIM" or u == "ROUND" or u == "COALESCE" or u == "IFNULL" or u == "CONCAT" or u == "SUBSTR" or u == "REPLACE" or u == "ABS" or u == "NOW" or u == "TODAY" or u == "CAST" or u == "COSINE_SIM" or u == "DOT" or u == "L2_DIST" or u == "TOKEN_COUNT" or u == "JSON_EXTRACT") and pos + 1 < nt and toks[(pos + 1)].text == "(":
             item.fn_name = u
             pos = pos + 2
             if pos < nt and toks[(pos)].text != ")":
                 item.arg = toks[(pos)].text
                 pos = pos + 1
+            if u == "CAST" and pos < nt and sql_tok_kw(toks[(pos)], "AS") == 1:
+                pos = pos + 1
+                if pos < nt:
+                    item.fn_arg2 = sql_str_upper(toks[(pos)].text)
+                    pos = pos + 1
             if pos < nt and toks[(pos)].text == ",":
                 pos = pos + 1
                 if pos < nt:
@@ -616,17 +695,25 @@ fn sql_parse(sql: string) -> SqlQuery:
             item.is_case = 1
             pos = pos + 1
             if pos < nt and sql_tok_kw(toks[(pos)], "WHEN") == 1: pos = pos + 1
-            if pos < nt: item.case_col = toks[(pos)].text; pos = pos + 1
+            if pos < nt:
+                item.case_col = toks[(pos)].text
+                pos = pos + 1
             if pos < nt:
                 op_t := toks[(pos)].text
                 item.case_op = if op_t == "<>": "!=" else: op_t
                 pos = pos + 1
-            if pos < nt: item.case_val = toks[(pos)].text; pos = pos + 1
+            if pos < nt:
+                item.case_val = toks[(pos)].text
+                pos = pos + 1
             if pos < nt and sql_tok_kw(toks[(pos)], "THEN") == 1: pos = pos + 1
-            if pos < nt: item.case_then = toks[(pos)].text; pos = pos + 1
+            if pos < nt:
+                item.case_then = toks[(pos)].text
+                pos = pos + 1
             if pos < nt and sql_tok_kw(toks[(pos)], "ELSE") == 1:
                 pos = pos + 1
-                if pos < nt: item.case_else = toks[(pos)].text; pos = pos + 1
+                if pos < nt:
+                    item.case_else = toks[(pos)].text
+                    pos = pos + 1
             if pos < nt and sql_tok_kw(toks[(pos)], "END") == 1: pos = pos + 1
             item.expr = "CASE"
             item.alias = "case"

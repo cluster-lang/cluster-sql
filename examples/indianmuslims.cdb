@@ -1,0 +1,12 @@
+#CLUSTER_DB v1
+@TABLE scholars
+@COLS id	name	era	city	works	field
+@ROW 1	Sir Syed Ahmad Khan	Modern	Aligarh	42	Education
+@ROW 2	Maulana Abul Kalam Azad	Modern	Delhi	30	Literature
+@ROW 3	Allama Iqbal	Modern	Sialkot	18	Poetry
+@TABLE cities_orders
+@COLS id	city	price
+@ROW 101	Delhi	49.50
+@ROW 102	Mumbai	120.00
+@ROW 104	Bangalore	85.25
+@ROW 105	Mumbai	30.00

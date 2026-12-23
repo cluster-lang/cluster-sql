@@ -91,4 +91,59 @@ printf "USE $SEC_DB;\nUNLOCK DATABASE 'MySecret123';\nSELECT token FROM secrets;
 "$BIN" --db "$SEC_DB" --password "MySecret123" "DECRYPT DATABASE 'MySecret123'" -q
 grep -q "^#CLUSTER_DB v1" "$SEC_DB"
 
+echo "11) Test BEGIN / COMMIT / ROLLBACK Transactions & PRIMARY KEY AUTO_INCREMENT"
+TX_DB="$TMP/tx.cdb"
+"$BIN" --db "$TX_DB" "CREATE TABLE accounts (id INT PRIMARY KEY AUTO_INCREMENT, name TEXT, bal INT); INSERT INTO accounts (name, bal) VALUES ('Alice', 100); INSERT INTO accounts (name, bal) VALUES ('Bob', 200)" -q
+"$BIN" --db "$TX_DB" "BEGIN; INSERT INTO accounts (name, bal) VALUES ('Temp', 999); ROLLBACK" -q
+test "$("$BIN" --db "$TX_DB" "SELECT COUNT(*) FROM accounts" -f csv -q | grep -c "^2$")" = "1"
+"$BIN" --db "$TX_DB" "BEGIN; INSERT INTO accounts (name, bal) VALUES ('Charlie', 300); COMMIT" -q
+"$BIN" --db "$TX_DB" "SELECT id, name FROM accounts ORDER BY id ASC" -f csv -q | grep -q "3,Charlie"
+if "$BIN" --db "$TX_DB" "INSERT INTO accounts VALUES (1, 'Dup', 0)" >/dev/null 2>&1; then
+    echo "FAIL: expected duplicate PRIMARY KEY to fail"
+    exit 1
+fi
+
+echo "12) Test INSERT INTO ... SELECT, IN (SELECT ...), COUNT(DISTINCT), IFNULL & CAST"
+"$BIN" --db "$TX_DB" "CREATE TABLE vip (id INT, city TEXT); INSERT INTO vip SELECT id, city FROM $ROOT/examples/orders.csv WHERE status = 'paid'" -q
+test "$("$BIN" --db "$TX_DB" "SELECT COUNT(DISTINCT city) FROM vip" -f csv -q | grep -c "^3$")" = "1"
+"$BIN" --db "$TX_DB" "SELECT id, city FROM $ROOT/examples/orders.csv WHERE id IN (SELECT id FROM vip) AND id = 104" -f csv -q | grep -q "104,Bangalore"
+"$BIN" "SELECT IFNULL('', 'fallback') AS a, CAST('42.9' AS INT) AS b FROM $ROOT/examples/orders.csv LIMIT 1" -f csv -q | grep -q "fallback,42"
+
+echo "13) Test AI Vector Search (COSINE_SIM, DOT, L2_DIST), TOKEN_COUNT & JSON_EXTRACT"
+cat > "$TMP/rag.jsonl" << 'EOF'
+{"id": 1, "doc": "Cluster SQL is a fast zero-dependency engine", "emb": "[1.0, 0.0, 0.0]", "meta": {"lang": "cluster"}}
+{"id": 2, "doc": "Cooking pasta recipe with tomato sauce", "emb": "[0.0, 1.0, 0.0]", "meta": {"lang": "food"}}
+{"id": 3, "doc": "Vector similarity and AI embeddings in SQL", "emb": "[0.9, 0.1, 0.0]", "meta": {"lang": "ai"}}
+EOF
+"$BIN" "SELECT id, COSINE_SIM(emb, '[1.0, 0.0, 0.0]') AS sim, TOKEN_COUNT(doc) AS toks, JSON_EXTRACT(meta, '$.lang') AS tag FROM $TMP/rag.jsonl ORDER BY sim DESC LIMIT 1" -f csv -q | grep -q "1,1,11,cluster"
+
+echo "14) Test HTTP+JSON --serve mode (GET /health, POST /query, GET /tables)"
+python3 - "$BIN" "$TX_DB" << 'PYEOF'
+import subprocess, time, urllib.request, json, sys
+bin_p, db_p = sys.argv[1], sys.argv[2]
+port = 18923
+proc = subprocess.Popen([bin_p, "--serve", str(port), "--db", db_p, "-q"])
+try:
+    for _ in range(20):
+        try:
+            r = urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1)
+            if r.status == 200:
+                break
+        except Exception:
+            time.sleep(0.05)
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/query",
+        data=json.dumps({"sql": "SELECT id, name FROM accounts WHERE id = 3"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    res = json.loads(urllib.request.urlopen(req, timeout=2).read().decode())
+    assert res["ok"] is True and res["rows"][0]["name"] == "Charlie", res
+    tbls = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/tables", timeout=2).read().decode())
+    assert tbls["ok"] is True and len(tbls["rows"]) >= 2, tbls
+finally:
+    proc.terminate()
+    proc.wait(timeout=3)
+PYEOF
+
 echo "ALL CLUSTER-SQL TESTS PASSED!"

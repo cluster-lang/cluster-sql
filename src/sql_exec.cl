@@ -105,6 +105,24 @@ fn sql_eval_where(cols: vector[string], row: vector[string], conds: vector[Where
     return acc
 
 fn sql_compute_agg(agg: string, arg: string, cols: vector[string], rows: vector[vector[string]]) -> string:
+    if agg == "COUNT_DISTINCT":
+        ci := sql_find_col(cols, arg)
+        seen := vector[string]()
+        mut i := 0
+        while i < list_size(rows):
+            v := if ci >= 0 and ci < list_size(rows[(i)]): rows[(i)][(ci)] else: ""
+            if v != "":
+                mut dup := 0
+                mut k := 0
+                while k < list_size(seen):
+                    if seen[(k)] == v:
+                        dup = 1
+                        break
+                    k = k + 1
+                if dup == 0:
+                    list_push(seen, v)
+            i = i + 1
+        return to_text(list_size(seen))
     if agg == "COUNT":
         if arg == "*":
             return to_text(list_size(rows))
@@ -216,10 +234,26 @@ fn sql_eval_item(it: SelectItem, cols: vector[string], row: vector[string]) -> s
             out := strbuf_finish(sb)
             strbuf_free(sb)
             return out
-        if it.fn_name == "COALESCE":
+        if it.fn_name == "COALESCE" or it.fn_name == "IFNULL":
             if v != "": return v
             ci2 := sql_find_col(cols, it.fn_arg2)
             return if ci2 >= 0 and ci2 < list_size(row): row[(ci2)] else: it.fn_arg2
+        if it.fn_name == "CAST":
+            if it.fn_arg2 == "INT":
+                return if sql_is_numeric(v) == 1: to_text(sql_parse_x10k(v) / 10000) else: "0"
+            if it.fn_arg2 == "REAL" or it.fn_arg2 == "FLOAT":
+                return if sql_is_numeric(v) == 1: sql_fmt_x10k(sql_parse_x10k(v)) else: "0"
+            return v
+        if it.fn_name == "TOKEN_COUNT":
+            return to_text(sql_token_count(v))
+        if it.fn_name == "JSON_EXTRACT":
+            return sql_json_extract(v, it.fn_arg2)
+        if it.fn_name == "COSINE_SIM" or it.fn_name == "DOT" or it.fn_name == "L2_DIST":
+            ci2 := sql_find_col(cols, it.fn_arg2)
+            v2 := if ci2 >= 0 and ci2 < list_size(row): row[(ci2)] else: it.fn_arg2
+            if it.fn_name == "COSINE_SIM": return sql_cosine_sim(v, v2)
+            if it.fn_name == "DOT": return sql_dot_prod(v, v2)
+            return sql_l2_dist(v, v2)
         if it.fn_name == "ROUND":
             if sql_is_numeric(v) == 0: return v
             vx := sql_parse_x10k(v)
@@ -273,6 +307,30 @@ fn sql_norm_db_path(name: string) -> string:
 fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
     if q.ok == 0:
         return ExecResult(ok=0, error=q.error, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+    if q.stmt == "BEGIN_TX":
+        if db_path == "" or file_exists(db_path) == 0:
+            return ExecResult(ok=0, error="BEGIN requires an active existing database", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        bak := db_path + ".txbak"
+        file_write(bak, file_read(db_path))
+        return ExecResult(ok=1, message="Transaction started", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+    if q.stmt == "COMMIT_TX":
+        if db_path != "":
+            bak := db_path + ".txbak"
+            if file_exists(bak) == 1:
+                remove(str_cstr(bak))
+        return ExecResult(ok=1, message="Committed", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+    if q.stmt == "ROLLBACK_TX":
+        if db_path == "":
+            return ExecResult(ok=0, error="ROLLBACK requires an active database", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        bak := db_path + ".txbak"
+        if file_exists(bak) == 0:
+            return ExecResult(ok=0, error="No active transaction to roll back", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        file_write(db_path, file_read(bak))
+        remove(str_cstr(bak))
+        return ExecResult(ok=1, message="Rolled back", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
     if q.stmt == "ENCRYPT_DB":
         if db_path == "" or file_exists(db_path) == 0:
@@ -497,7 +555,7 @@ fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
         sql_cdb_save_all_sec(db_path, db_pass, new_names, new_tables)
         return ExecResult(ok=1, message="Dropped table " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
-    if q.stmt == "CREATE" or q.stmt == "INSERT" or q.stmt == "UPDATE" or q.stmt == "DELETE":
+    if q.stmt == "CREATE" or q.stmt == "INSERT" or q.stmt == "INSERT_SELECT" or q.stmt == "UPDATE" or q.stmt == "DELETE":
         if db_path == "":
             return ExecResult(ok=0, error="DDL/DML requires --db <file.cdb>", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         names := vector[string]()
@@ -518,12 +576,50 @@ fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
             if tidx >= 0:
                 return ExecResult(ok=0, error="Table already exists: " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
             list_push(names, q.table_name)
-            list_push(tables, TableData(cols=q.col_defs, rows=vector[vector[string]]()))
+            list_push(tables, TableData(cols=q.col_defs, rows=vector[vector[string]](), pk_col=q.pk_col, auto_inc=q.auto_inc, next_ai=1))
             sql_cdb_save_all_sec(db_path, db_pass, names, tables)
             return ExecResult(ok=1, message="Created table " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
         if tidx < 0:
             return ExecResult(ok=0, error="Table not found: " + q.table_name, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+        if q.stmt == "INSERT_SELECT":
+            sub_q := sql_parse(q.union_sql)
+            sub_res := sql_execute_sec(sub_q, db_path, db_pass)
+            if sub_res.ok == 0:
+                return sub_res
+            tbl := tables[(tidx)]
+            ncols := list_size(tbl.cols)
+            mut ins_cnt := 0
+            mut ri := 0
+            while ri < list_size(sub_res.table.rows):
+                srow := sub_res.table.rows[(ri)]
+                row := vector[string]()
+                mut c := 0
+                while c < ncols:
+                    list_push(row, "")
+                    c = c + 1
+                if list_size(q.insert_cols) > 0:
+                    mut k := 0
+                    while k < list_size(q.insert_cols) and k < list_size(srow):
+                        ci := sql_find_col(tbl.cols, q.insert_cols[(k)])
+                        if ci >= 0: row[(ci)] = srow[(k)]
+                        k = k + 1
+                else:
+                    mut k := 0
+                    while k < ncols and k < list_size(srow):
+                        row[(k)] = srow[(k)]
+                        k = k + 1
+                if tbl.auto_inc == 1 and tbl.pk_col != "":
+                    pk_i := sql_find_col(tbl.cols, tbl.pk_col)
+                    if pk_i >= 0 and row[(pk_i)] == "":
+                        row[(pk_i)] = to_text(tbl.next_ai)
+                        tables[(tidx)].next_ai = tables[(tidx)].next_ai + 1
+                list_push(tables[(tidx)].rows, row)
+                ins_cnt = ins_cnt + 1
+                ri = ri + 1
+            sql_cdb_save_all_sec(db_path, db_pass, names, tables)
+            return ExecResult(ok=1, affected=ins_cnt, message="Inserted " + to_text(ins_cnt) + " row(s)", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
         if q.stmt == "INSERT":
             tbl := tables[(tidx)]
@@ -544,6 +640,22 @@ fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
                 while k < ncols and k < list_size(q.insert_vals):
                     row[(k)] = q.insert_vals[(k)]
                     k = k + 1
+            // Enforce AUTO_INCREMENT and PRIMARY KEY uniqueness
+            if tbl.pk_col != "":
+                pk_i := sql_find_col(tbl.cols, tbl.pk_col)
+                if pk_i >= 0:
+                    if row[(pk_i)] == "" and tbl.auto_inc == 1:
+                        row[(pk_i)] = to_text(tbl.next_ai)
+                        tables[(tidx)].next_ai = tables[(tidx)].next_ai + 1
+                    elif tbl.auto_inc == 1 and sql_is_numeric(row[(pk_i)]) == 1:
+                        nv := sql_parse_x10k(row[(pk_i)]) / 10000
+                        if nv >= tables[(tidx)].next_ai:
+                            tables[(tidx)].next_ai = nv + 1
+                    mut rchk := 0
+                    while rchk < list_size(tbl.rows):
+                        if tbl.rows[(rchk)][(pk_i)] == row[(pk_i)] and row[(pk_i)] != "":
+                            return ExecResult(ok=0, error="Duplicate PRIMARY KEY value: " + row[(pk_i)], table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+                        rchk = rchk + 1
             list_push(tables[(tidx)].rows, row)
             sql_cdb_save_all_sec(db_path, db_pass, names, tables)
             return ExecResult(ok=1, affected=1, message="Inserted 1 row", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
@@ -650,6 +762,21 @@ fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
                 list_push(joined_rows, combined)
             li = li + 1
         src_tbl = TableData(cols=joined_cols, rows=joined_rows)
+
+    // Resolve IN / NOT IN (SELECT ...) subqueries before row filtering
+    mut wi := 0
+    while wi < list_size(q.where_conds):
+        if q.where_conds[(wi)].subquery_sql != "":
+            sq := sql_parse(q.where_conds[(wi)].subquery_sql)
+            sres := sql_execute_sec(sq, db_path, db_pass)
+            if sres.ok == 0:
+                return sres
+            mut sr := 0
+            while sr < list_size(sres.table.rows):
+                if list_size(sres.table.rows[(sr)]) > 0:
+                    list_push(q.where_conds[(wi)].in_vals, sres.table.rows[(sr)][(0)])
+                sr = sr + 1
+        wi = wi + 1
 
     // Filter WHERE
     filtered := vector[vector[string]]()

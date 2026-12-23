@@ -6,6 +6,7 @@ import src.sql_util
 import src.sql_parser
 import src.sql_exec
 import src.sql_format
+import src.sql_http
 
 fn print_usage():
     put "cluster-sql 1.0.0 - Embedded Pure-Cluster SQL Engine for CSV, TSV, JSONL & .cdb"
@@ -20,6 +21,7 @@ fn print_usage():
     put "  -f, --format <fmt>       table | csv | tsv | json | jsonl | md (default: table)"
     put "  -s, --script <file.sql>  Execute multi-statement .sql script file"
     put "  -o, --output <path>      Write output to file instead of stdout"
+    put "      --serve <port>       Start HTTP+JSON SQL server (POST /query, GET /tables)"
     put "      --repl               Start interactive SQL prompt"
     put "  -q, --quiet              Suppress row count / timing footer"
     put "  -h, --help               Show help"
@@ -133,6 +135,7 @@ fn main() -> int:
     mut format := "table"
     mut out_path := ""
     mut script_path := ""
+    mut serve_port := 0
     mut quiet := 0
     mut repl := 0
     mut sql := ""
@@ -168,6 +171,12 @@ fn main() -> int:
             i = i + 1; out_path = sys_arg(i)
         elif a == "-q" or a == "--quiet":
             quiet = 1
+        elif a == "--serve":
+            if i + 1 >= argc:
+                put "Error: missing port for --serve"
+                return 2
+            i = i + 1
+            serve_port = sql_parse_x10k(sys_arg(i)) / 10000
         elif a == "--repl":
             repl = 1
         elif str_starts_with(a, "-") == 1:
@@ -180,6 +189,8 @@ fn main() -> int:
                 sql = sql + " " + a
         i = i + 1
 
+    if serve_port > 0:
+        return sql_run_http_server(serve_port, db_path, db_pass, quiet)
     if script_path != "":
         if file_exists(script_path) == 0:
             put "Error: SQL script not found: " + script_path
