@@ -146,4 +146,15 @@ finally:
     proc.wait(timeout=3)
 PYEOF
 
+echo "15) Test DuckDB features: WITH CTEs, Window Functions, SUMMARIZE, EXCLUDE, FROM-first & *.csv Glob"
+"$BIN" "WITH paid AS (SELECT id, city, price FROM $ROOT/examples/orders.csv WHERE status = 'paid') SELECT city, COUNT(*) AS cnt FROM paid GROUP BY city ORDER BY cnt DESC LIMIT 1" -f csv -q | grep -q "Mumbai,2"
+"$BIN" "SELECT id, city, price, ROW_NUMBER() OVER (PARTITION BY city ORDER BY price DESC) AS rn, SUM(price) OVER (PARTITION BY city ORDER BY price DESC) AS run_tot FROM $ROOT/examples/orders.csv WHERE status = 'paid' ORDER BY id ASC" -f csv -q | grep -q "105,Mumbai,30.00,2,150"
+"$BIN" "SUMMARIZE $ROOT/examples/orders.csv" -f csv -q | grep -q "price,REAL,15.00,120.00,59.95,5,0"
+"$BIN" "SELECT * EXCLUDE (user_id, status) FROM $ROOT/examples/orders.csv WHERE id = 101" -f csv -q | grep -q "101,Delhi,49.50"
+"$BIN" "FROM $ROOT/examples/orders.csv SELECT id, city WHERE id = 104" -f csv -q | grep -q "104,Bangalore"
+mkdir -p "$TMP/globs"
+printf "k,v\na,10\n" > "$TMP/globs/part1.csv"
+printf "k,v\nb,20\n" > "$TMP/globs/part2.csv"
+"$BIN" "SELECT SUM(v) AS tot FROM '$TMP/globs/*.csv'" -f csv -q | grep -q "^30$"
+
 echo "ALL CLUSTER-SQL TESTS PASSED!"

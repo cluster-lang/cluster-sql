@@ -413,6 +413,14 @@ fn sql_read_stdin_line(&eof: int) -> string:
     strbuf_free(sb)
     return out
 
+fn sql_load_one_file(path: string) -> TableData:
+    raw := file_read(path)
+    if sql_ends_with_ci(path, ".jsonl") == 1 or sql_ends_with_ci(path, ".ndjson") == 1:
+        return sql_load_jsonl(raw)
+    if sql_ends_with_ci(path, ".tsv") == 1:
+        return sql_load_csv(raw, 9)
+    return sql_load_csv(raw, 44)
+
 fn sql_load_source_sec(src_name: string, db_path: string, db_pass: string, &err: string) -> TableData:
     if src_name == "stdin" or src_name == "-":
         raw := sql_read_stdin_all()
@@ -421,13 +429,46 @@ fn sql_load_source_sec(src_name: string, db_path: string, db_pass: string, &err:
             return sql_load_jsonl(raw)
         return sql_load_csv(raw, 44)
 
+    if str_contains(src_name, "*") == 1:
+        mut slash := -1
+        mut k := 0
+        while k < len(src_name):
+            if byte_at(src_name, k) == 47: slash = k
+            k = k + 1
+        dir := if slash >= 0: substring(src_name, 0, slash) else: "."
+        pat := if slash >= 0: substring(src_name, slash + 1, len(src_name) - slash - 1) else: src_name
+        psb := strbuf_new(len(pat) + 4)
+        mut pk := 0
+        while pk < len(pat):
+            pc := byte_at(pat, pk)
+            strbuf_push_char(psb, if pc == 42: 37 else: pc)
+            pk = pk + 1
+        like_pat := strbuf_finish(psb)
+        strbuf_free(psb)
+        entries := fs_list_dir(dir)
+        mut merged := TableData(cols=vector[string](), rows=vector[vector[string]]())
+        mut found_any := 0
+        mut ei := 0
+        while ei < list_size(entries):
+            nm := entries[(ei)]
+            if nm != "." and nm != ".." and sql_like_match(nm, like_pat) == 1:
+                fp := if dir == ".": nm else: dir + "/" + nm
+                if fs_is_dir(fp) == 0:
+                    sub := sql_load_one_file(fp)
+                    if found_any == 0:
+                        merged.cols = sub.cols
+                        found_any = 1
+                    mut ri := 0
+                    while ri < list_size(sub.rows):
+                        list_push(merged.rows, sub.rows[(ri)])
+                        ri = ri + 1
+            ei = ei + 1
+        if found_any == 0:
+            err = "No files matched glob: " + src_name
+        return merged
+
     if file_exists(src_name) == 1:
-        raw := file_read(src_name)
-        if sql_ends_with_ci(src_name, ".jsonl") == 1 or sql_ends_with_ci(src_name, ".ndjson") == 1:
-            return sql_load_jsonl(raw)
-        if sql_ends_with_ci(src_name, ".tsv") == 1:
-            return sql_load_csv(raw, 9)
-        return sql_load_csv(raw, 44)
+        return sql_load_one_file(src_name)
 
     // Try .cdb database table lookup
     if db_path != "" and file_exists(db_path) == 1:

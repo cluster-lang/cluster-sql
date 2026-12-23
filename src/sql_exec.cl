@@ -304,9 +304,120 @@ fn sql_norm_db_path(name: string) -> string:
         return name
     return name + ".cdb"
 
-fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
+fn sql_col_excluded(cname: string, excl: vector[string]) -> int:
+    low := sql_str_lower(cname)
+    mut i := 0
+    while i < list_size(excl):
+        if sql_str_lower(excl[(i)]) == low:
+            return 1
+        i = i + 1
+    return 0
+
+fn sql_compute_window_col(it: SelectItem, cols: vector[string], rows: vector[vector[string]]) -> vector[string]:
+    nr := list_size(rows)
+    res := vector[string]()
+    mut i := 0
+    while i < nr:
+        list_push(res, "")
+        i = i + 1
+    if nr == 0:
+        return res
+    p_idx := if it.win_part != "": sql_find_col(cols, it.win_part) else: -1
+    o_idx := if it.win_ord != "": sql_find_col(cols, it.win_ord) else: -1
+    a_idx := if it.arg != "" and it.arg != "*": sql_find_col(cols, it.arg) else: -1
+
+    // Group row indices by partition key
+    pkeys := vector[string]()
+    pbuckets := vector[vector[int]]()
+    i = 0
+    while i < nr:
+        pk := if p_idx >= 0 and p_idx < list_size(rows[(i)]): rows[(i)][(p_idx)] else: "__ALL__"
+        mut found := -1
+        mut k := 0
+        while k < list_size(pkeys):
+            if pkeys[(k)] == pk:
+                found = k
+                break
+            k = k + 1
+        if found < 0:
+            list_push(pkeys, pk)
+            b := vector[int]()
+            list_push(b, i)
+            list_push(pbuckets, b)
+        else:
+            list_push(pbuckets[(found)], i)
+        i = i + 1
+
+    mut bi := 0
+    while bi < list_size(pbuckets):
+        b := pbuckets[(bi)]
+        nb := list_size(b)
+        // Sort bucket indices if ORDER BY inside OVER()
+        if o_idx >= 0:
+            mut x := 0
+            while x < nb:
+                mut y := x + 1
+                while y < nb:
+                    cmp := sql_cmp_values(rows[(b[(x)])][(o_idx)], rows[(b[(y)])][(o_idx)])
+                    if (it.win_desc == 0 and cmp > 0) or (it.win_desc == 1 and cmp < 0):
+                        tmp := b[(x)]
+                        b[(x)] = b[(y)]
+                        b[(y)] = tmp
+                    y = y + 1
+                x = x + 1
+        mut run_sum := 0
+        mut rank_val := 1
+        mut j := 0
+        while j < nb:
+            ridx := b[(j)]
+            if it.win_fn == "ROW_NUMBER":
+                res[(ridx)] = to_text(j + 1)
+            elif it.win_fn == "RANK":
+                if j > 0 and o_idx >= 0 and sql_cmp_values(rows[(b[(j - 1)])][(o_idx)], rows[(ridx)][(o_idx)]) != 0:
+                    rank_val = j + 1
+                res[(ridx)] = to_text(rank_val)
+            elif it.win_fn == "SUM":
+                if a_idx >= 0 and sql_is_numeric(rows[(ridx)][(a_idx)]) == 1:
+                    run_sum = run_sum + sql_parse_x10k(rows[(ridx)][(a_idx)])
+                res[(ridx)] = sql_fmt_x10k(run_sum)
+            elif it.win_fn == "COUNT":
+                res[(ridx)] = to_text(j + 1)
+            j = j + 1
+        bi = bi + 1
+    return res
+
+fn sql_load_with_ctes(src_name: string, db_path: string, db_pass: string, cte_names: vector[string], cte_tables: vector[TableData], &err: string) -> TableData:
+    low := sql_str_lower(src_name)
+    mut i := 0
+    while i < list_size(cte_names):
+        if sql_str_lower(cte_names[(i)]) == low:
+            return cte_tables[(i)]
+        i = i + 1
+    return sql_load_source_sec(src_name, db_path, db_pass, err)
+
+fn sql_execute_with_ctes(q: SqlQuery, db_path: string, db_pass: string, cte_names: vector[string], cte_tables: vector[TableData]) -> ExecResult:
     if q.ok == 0:
         return ExecResult(ok=0, error=q.error, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+
+    if q.stmt == "WITH":
+        c_names := vector[string]()
+        c_tables := vector[TableData]()
+        mut i := 0
+        while i < list_size(cte_names):
+            list_push(c_names, cte_names[(i)])
+            list_push(c_tables, cte_tables[(i)])
+            i = i + 1
+        i = 0
+        while i < list_size(q.cte_names):
+            cq := sql_parse(q.cte_sqls[(i)])
+            cres := sql_execute_with_ctes(cq, db_path, db_pass, c_names, c_tables)
+            if cres.ok == 0:
+                return cres
+            list_push(c_names, q.cte_names[(i)])
+            list_push(c_tables, cres.table)
+            i = i + 1
+        mq := sql_parse(q.union_sql)
+        return sql_execute_with_ctes(mq, db_path, db_pass, c_names, c_tables)
 
     if q.stmt == "BEGIN_TX":
         if db_path == "" or file_exists(db_path) == 0:
@@ -424,9 +535,51 @@ fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
             i = i + 1
         return ExecResult(ok=1, table=TableData(cols=["table_name", "rows"], rows=out_rows))
 
+    if q.stmt == "SUMMARIZE":
+        mut err := ""
+        tbl := sql_load_with_ctes(q.from_src, db_path, db_pass, cte_names, cte_tables, err)
+        if err != "":
+            return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
+        srows := vector[vector[string]]()
+        nrows := list_size(tbl.rows)
+        mut c := 0
+        while c < list_size(tbl.cols):
+            mut cnt := 0
+            mut nulls := 0
+            mut all_int := 1
+            mut all_num := 1
+            mut sum_x := 0
+            mut num_cnt := 0
+            mut min_v := ""
+            mut max_v := ""
+            mut r := 0
+            while r < nrows:
+                v := if c < list_size(tbl.rows[(r)]): tbl.rows[(r)][(c)] else: ""
+                if v == "":
+                    nulls = nulls + 1
+                else:
+                    cnt = cnt + 1
+                    if min_v == "" or sql_cmp_values(v, min_v) < 0: min_v = v
+                    if max_v == "" or sql_cmp_values(v, max_v) > 0: max_v = v
+                    if sql_is_numeric(v) == 1:
+                        sum_x = sum_x + sql_parse_x10k(v)
+                        num_cnt = num_cnt + 1
+                        if str_contains(v, ".") == 1: all_int = 0
+                    else:
+                        all_int = 0
+                        all_num = 0
+                r = r + 1
+            mut typ := "TEXT"
+            if cnt > 0 and all_int == 1: typ = "INT"
+            elif cnt > 0 and all_num == 1: typ = "REAL"
+            avg_s := if num_cnt > 0: sql_fmt_x10k(sum_x / num_cnt) else: ""
+            list_push(srows, [tbl.cols[(c)], typ, min_v, max_v, avg_s, to_text(cnt), to_text(nulls)])
+            c = c + 1
+        return ExecResult(ok=1, table=TableData(cols=["column_name", "column_type", "min", "max", "avg", "count", "null_count"], rows=srows))
+
     if q.stmt == "DESCRIBE":
         mut err := ""
-        tbl := sql_load_source_sec(q.from_src, db_path, db_pass, err)
+        tbl := sql_load_with_ctes(q.from_src, db_path, db_pass, cte_names, cte_tables, err)
         if err != "":
             return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         drows := vector[vector[string]]()
@@ -694,7 +847,7 @@ fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
 
     // SELECT
     mut err := ""
-    mut src_tbl := sql_load_source_sec(q.from_src, db_path, db_pass, err)
+    mut src_tbl := sql_load_with_ctes(q.from_src, db_path, db_pass, cte_names, cte_tables, err)
     if err != "":
         return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
@@ -706,7 +859,7 @@ fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
             ci = ci + 1
 
     if q.join_src != "":
-        mut jtbl := sql_load_source_sec(q.join_src, db_path, db_pass, err)
+        mut jtbl := sql_load_with_ctes(q.join_src, db_path, db_pass, cte_names, cte_tables, err)
         if err != "":
             return ExecResult(ok=0, error=err, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         if q.join_alias != "":
@@ -865,19 +1018,23 @@ fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
                 list_push(out_rows, orow)
             gk_i = gk_i + 1
     else:
-        // Projection (expand '*', evaluate scalar functions & arithmetic)
-        mut has_star_only := 1
+        // Projection (expand '*', EXCLUDE, evaluate window functions, scalar functions & arithmetic)
+        win_cols := vector[vector[string]]()
         si = 0
         while si < list_size(q.select_items):
             it := q.select_items[(si)]
+            if it.win_fn != "":
+                list_push(win_cols, sql_compute_window_col(it, src_tbl.cols, filtered))
+            else:
+                list_push(win_cols, vector[string]())
             if it.expr == "*":
                 mut ci := 0
                 while ci < list_size(src_tbl.cols):
-                    list_push(out_cols, src_tbl.cols[(ci)])
+                    if sql_col_excluded(src_tbl.cols[(ci)], q.exclude_cols) == 0:
+                        list_push(out_cols, src_tbl.cols[(ci)])
                     ci = ci + 1
             else:
-                has_star_only = 0
-                if it.fn_name == "" and it.arith_op == "" and it.is_case == 0:
+                if it.fn_name == "" and it.arith_op == "" and it.is_case == 0 and it.win_fn == "":
                     ci := sql_find_col(src_tbl.cols, it.expr)
                     if ci < 0:
                         return ExecResult(ok=0, error="Unknown column: " + it.expr, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
@@ -895,8 +1052,11 @@ fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
                 if it.expr == "*":
                     mut ci := 0
                     while ci < list_size(src_tbl.cols):
-                        list_push(orow, if ci < list_size(src_r): src_r[(ci)] else: "")
+                        if sql_col_excluded(src_tbl.cols[(ci)], q.exclude_cols) == 0:
+                            list_push(orow, if ci < list_size(src_r): src_r[(ci)] else: "")
                         ci = ci + 1
+                elif it.win_fn != "":
+                    list_push(orow, win_cols[(si)][(ri)])
                 else:
                     list_push(orow, sql_eval_item(it, src_tbl.cols, src_r))
                 si = si + 1
@@ -995,6 +1155,9 @@ fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
 
     n_all := list_size(out_rows)
     return ExecResult(ok=1, table=TableData(cols=out_cols, rows=out_rows), affected=n_all)
+
+fn sql_execute_sec(q: SqlQuery, db_path: string, db_pass: string) -> ExecResult:
+    return sql_execute_with_ctes(q, db_path, db_pass, vector[string](), vector[TableData]())
 
 fn sql_execute(q: SqlQuery, db_path: string) -> ExecResult:
     return sql_execute_sec(q, db_path, "")
