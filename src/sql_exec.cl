@@ -231,9 +231,7 @@ fn sql_eval_item(it: SelectItem, cols: vector[string], row: vector[string]) -> s
                 else:
                     strbuf_push_char(sb, byte_at(v, ri))
                     ri = ri + 1
-            out := strbuf_finish(sb)
-            strbuf_free(sb)
-            return out
+            return strbuf_take(sb)
         if it.fn_name == "COALESCE" or it.fn_name == "IFNULL":
             if v != "": return v
             ci2 := sql_find_col(cols, it.fn_arg2)
@@ -296,8 +294,6 @@ fn sql_eval_item(it: SelectItem, cols: vector[string], row: vector[string]) -> s
     if ci >= 0 and ci < list_size(row):
         return row[(ci)]
     return ""
-
-extern fn remove(path: ptr) -> int
 
 fn sql_norm_db_path(name: string) -> string:
     if sql_ends_with_ci(name, ".cdb") == 1:
@@ -430,7 +426,7 @@ fn sql_execute_with_ctes(q: SqlQuery, db_path: string, db_pass: string, cte_name
         if db_path != "":
             bak := db_path + ".txbak"
             if file_exists(bak) == 1:
-                remove(str_cstr(bak))
+                fs_remove(bak)
         return ExecResult(ok=1, message="Committed", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
     if q.stmt == "ROLLBACK_TX":
@@ -440,7 +436,7 @@ fn sql_execute_with_ctes(q: SqlQuery, db_path: string, db_pass: string, cte_name
         if file_exists(bak) == 0:
             return ExecResult(ok=0, error="No active transaction to roll back", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
         file_write(db_path, file_read(bak))
-        remove(str_cstr(bak))
+        fs_remove(bak)
         return ExecResult(ok=1, message="Rolled back", table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
     if q.stmt == "ENCRYPT_DB":
@@ -516,7 +512,7 @@ fn sql_execute_with_ctes(q: SqlQuery, db_path: string, db_pass: string, cte_name
             if q.if_exists == 1:
                 return ExecResult(ok=1, message="Database did not exist: " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
             return ExecResult(ok=0, error="Database not found: " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
-        remove(str_cstr(p))
+        fs_remove(p)
         return ExecResult(ok=1, message="Dropped database " + p, table=TableData(cols=vector[string](), rows=vector[vector[string]]()))
 
     if q.stmt == "SHOW":

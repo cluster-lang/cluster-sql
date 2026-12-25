@@ -15,6 +15,17 @@ model TableData:
     pk_col: string := ""
     auto_inc: int := 0
     next_ai: int := 1
+    // Sorted parallel PK index: pk_keys[i] is the PK value of pk_rows[i], sorted ascending.
+    // Populated by sql_pk_rebuild(); empty when the table has no PRIMARY KEY or on load
+    // (the .cdb file stores only @STATS lines; the index is rebuilt on demand).
+    pk_keys: vector[string] := vector[string]()
+    pk_rows: vector[int] := vector[int]()
+    // Per-column column statistics (persisted as "@STATS c<TAB>min<TAB>max<TAB>nulls<TAB>ndistinct"
+    // lines in the .cdb file). Empty by default; recomputed on every save.
+    st_min: vector[string] := vector[string]()
+    st_max: vector[string] := vector[string]()
+    st_nulls: vector[int] := vector[int]()
+    st_ndist: vector[int] := vector[int]()
 
 fn sql_str_lower(s: string) -> string:
     n := len(s)
@@ -27,9 +38,7 @@ fn sql_str_lower(s: string) -> string:
         else:
             strbuf_push_char(sb, c)
         i = i + 1
-    out := strbuf_finish(sb)
-    strbuf_free(sb)
-    return out
+    return strbuf_take(sb)
 
 fn sql_str_upper(s: string) -> string:
     n := len(s)
@@ -42,9 +51,7 @@ fn sql_str_upper(s: string) -> string:
         else:
             strbuf_push_char(sb, c)
         i = i + 1
-    out := strbuf_finish(sb)
-    strbuf_free(sb)
-    return out
+    return strbuf_take(sb)
 
 fn sql_starts_with_ci(s: string, pref: string) -> int:
     if len(s) < len(pref):
@@ -262,9 +269,7 @@ fn sql_read_json_str(s: string, &pos: int) -> string:
             break
         strbuf_push_char(sb, c)
         pos = pos + 1
-    out := strbuf_finish(sb)
-    strbuf_free(sb)
-    return out
+    return strbuf_take(sb)
 
 fn sql_parse_json_obj(line: string, &keys: vector[string], &vals: vector[string]):
     n := len(line)
@@ -389,9 +394,7 @@ fn sql_read_stdin_all() -> string:
             break
         strbuf_push_bytes(sb, buf, n)
     mem_free(buf)
-    out := strbuf_finish(sb)
-    strbuf_free(sb)
-    return out
+    return strbuf_take(sb)
 
 fn sql_read_stdin_line(&eof: int) -> string:
     one := mem_alloc(2)
@@ -409,9 +412,7 @@ fn sql_read_stdin_line(&eof: int) -> string:
         if b != 13:
             strbuf_push_char(sb, b)
     mem_free(one)
-    out := strbuf_finish(sb)
-    strbuf_free(sb)
-    return out
+    return strbuf_take(sb)
 
 fn sql_load_one_file(path: string) -> TableData:
     raw := file_read(path)
@@ -443,8 +444,7 @@ fn sql_load_source_sec(src_name: string, db_path: string, db_pass: string, &err:
             pc := byte_at(pat, pk)
             strbuf_push_char(psb, if pc == 42: 37 else: pc)
             pk = pk + 1
-        like_pat := strbuf_finish(psb)
-        strbuf_free(psb)
+        like_pat := strbuf_take(psb)
         entries := fs_list_dir(dir)
         mut merged := TableData(cols=vector[string](), rows=vector[vector[string]]())
         mut found_any := 0
@@ -494,9 +494,7 @@ fn sql_escape_cell(s: string) -> string:
         elif c == 92: strbuf_push(sb, "\\\\")
         else: strbuf_push_char(sb, c)
         i = i + 1
-    out := strbuf_finish(sb)
-    strbuf_free(sb)
-    return out
+    return strbuf_take(sb)
 
 fn sql_unescape_cell(s: string) -> string:
     n := len(s)
@@ -514,9 +512,7 @@ fn sql_unescape_cell(s: string) -> string:
             continue
         strbuf_push_char(sb, c)
         i = i + 1
-    out := strbuf_finish(sb)
-    strbuf_free(sb)
-    return out
+    return strbuf_take(sb)
 
 fn sql_split_tab_cells(line: string) -> vector[string]:
     out := vector[string]()
@@ -581,7 +577,81 @@ fn sql_cdb_parse_text(raw: string, &names: vector[string], &tables: vector[Table
         elif str_starts_with(ln, "@ROW ") == 1 and cur_idx >= 0:
             row := sql_split_tab_cells(substring(ln, 5, len(ln) - 5))
             list_push(tables[(cur_idx)].rows, row)
+        elif str_starts_with(ln, "@STATS ") == 1 and cur_idx >= 0:
+            cells := sql_split_tab_cells(substring(ln, 7, len(ln) - 7))
+            if list_size(cells) == 5:
+                cname := cells[(0)]
+                ci := sql_find_col(tables[(cur_idx)].cols, cname)
+                if ci >= 0 and ci < list_size(tables[(cur_idx)].st_min):
+                    tables[(cur_idx)].st_min[(ci)] = cells[(1)]
+                    tables[(cur_idx)].st_max[(ci)] = cells[(2)]
+                    tables[(cur_idx)].st_nulls[(ci)] = sql_parse_x10k(cells[(3)]) / 10000
+                    tables[(cur_idx)].st_ndist[(ci)] = sql_parse_x10k(cells[(4)]) / 10000
         i = i + 1
+    // Build the sorted PK index for every table that declares a PRIMARY KEY
+    mut ti := 0
+    while ti < list_size(names):
+        tbl := tables[(ti)]
+        if tbl.pk_col != "" and list_size(tbl.pk_keys) == 0:
+            sql_pk_rebuild(tables[(ti)])
+        ti = ti + 1
+
+// Rebuild the sorted PK index (pk_keys, pk_rows) of one table from its rows.
+// O(n log n); called after INSERT/DELETE (full rebuild) and after UPDATE touching the PK col.
+fn sql_pk_rebuild(t: TableData):
+    t.pk_keys = vector[string]()
+    t.pk_rows = vector[int]()
+    pk_i := sql_find_col(t.cols, t.pk_col)
+    if pk_i < 0:
+        return
+    // Collect (key, row) pairs, then sort ascending by sql_cmp_values carrying row
+    // indices along (selection sort over a copy of the working vectors)
+    mut skeys := vector[string]()
+    mut srows := vector[int]()
+    mut ri := 0
+    while ri < list_size(t.rows):
+        key := if pk_i < list_size(t.rows[(ri)]): t.rows[(ri)][(pk_i)] else: ""
+        if key == "":
+            ri = ri + 1
+            continue
+        list_push(skeys, key)
+        list_push(srows, ri)
+        ri = ri + 1
+    mut n := list_size(skeys)
+    mut i := 0
+    while i < n:
+        mut bi := i
+        mut j := i + 1
+        while j < n:
+            if sql_cmp_values(skeys[(j)], skeys[(bi)]) < 0:
+                bi = j
+            j = j + 1
+        if bi != i:
+            tk := skeys[(bi)]
+            tr := srows[(bi)]
+            skeys[(bi)] = skeys[(i)]
+            srows[(bi)] = srows[(i)]
+            skeys[(i)] = tk
+            srows[(i)] = tr
+        i = i + 1
+    t.pk_keys = skeys
+    t.pk_rows = srows
+
+// Binary search for a PK value in the sorted pk_keys vector.
+// Returns the row index whose pk equals the key, or -1.
+fn sql_pk_lookup(t: TableData, key: string) -> int:
+    mut lo := 0
+    mut hi := list_size(t.pk_keys)
+    while lo < hi:
+        mid := (lo + hi) / 2
+        c := sql_cmp_values(key, t.pk_keys[(mid)])
+        if c == 0:
+            return t.pk_rows[(mid)]
+        if c < 0:
+            hi = mid
+        else:
+            lo = mid + 1
+    return -1
 
 fn sql_cdb_is_encrypted(db_path: string) -> int:
     if file_exists(db_path) == 0:
@@ -674,9 +744,7 @@ fn sql_cdb_serialize(names: vector[string], tables: vector[TableData]) -> string
             strbuf_push_char(sb, 10)
             ri = ri + 1
         ti = ti + 1
-    out := strbuf_finish(sb)
-    strbuf_free(sb)
-    return out
+    return strbuf_take(sb)
 
 fn sql_cdb_save_all_sec(db_path: string, pass: string, names: vector[string], tables: vector[TableData]) -> int:
     plain := sql_cdb_serialize(names, tables)
@@ -850,3 +918,136 @@ fn sql_json_extract(json_str: string, path: string) -> string:
                 cur = found
         i = i + 1
     return cur
+
+// --- JSON array-of-arrays parsing (used by PUT /table/<name> row upserts) ---
+// Unquote/unescape one JSON scalar cell: "text" -> text, null -> "", numbers stay textual
+fn sql_json_cell_val(s: string) -> string:
+    t := str_trim(s)
+    if len(t) > 0 and byte_at(t, 0) == 34:
+        mut p := 0
+        return sql_read_json_str(t, p)
+    if t == "null":
+        return ""
+    return t
+
+// Parse one JSON row element ([a, b, ...]) into cells; scalars become 1-cell rows
+fn sql_parse_json_row(elem: string) -> vector[string]:
+    out := vector[string]()
+    n := len(elem)
+    mut i := 0
+    while i < n and byte_at(elem, i) != 91:
+        i = i + 1
+    if i >= n:
+        list_push(out, sql_json_cell_val(elem))
+        return out
+    i = i + 1
+    mut depth := 0
+    mut in_s := 0
+    mut cell_start := i
+    while i < n:
+        c := byte_at(elem, i)
+        if in_s == 1:
+            if c == 92:
+                i = i + 2
+                continue
+            if c == 34:
+                in_s = 0
+        else:
+            if c == 34:
+                in_s = 1
+            elif c == 91 or c == 123:
+                depth = depth + 1
+            elif c == 93 or c == 125:
+                if depth == 0:
+                    cell := str_trim(substring(elem, cell_start, i - cell_start))
+                    list_push(out, sql_json_cell_val(cell))
+                    return out
+                depth = depth - 1
+            elif c == 44 and depth == 0:
+                cell := str_trim(substring(elem, cell_start, i - cell_start))
+                list_push(out, sql_json_cell_val(cell))
+                cell_start = i + 1
+        i = i + 1
+    return out
+
+// Parse a JSON array of arrays: [[v1, v2], [v3, v4]] -> vector[vector[string]]
+fn sql_parse_json_rows(s: string) -> vector[vector[string]]:
+    out := vector[vector[string]]()
+    n := len(s)
+    mut i := 0
+    while i < n and byte_at(s, i) != 91:
+        i = i + 1
+    if i >= n:
+        return out
+    i = i + 1
+    mut depth := 0
+    mut in_s := 0
+    mut elem_start := i
+    while i < n:
+        c := byte_at(s, i)
+        if in_s == 1:
+            if c == 92:
+                i = i + 2
+                continue
+            if c == 34:
+                in_s = 0
+        else:
+            if c == 34:
+                in_s = 1
+            elif c == 91 or c == 123:
+                depth = depth + 1
+            elif c == 93 or c == 125:
+                if depth == 0:
+                    elem := str_trim(substring(s, elem_start, i - elem_start))
+                    if elem != "":
+                        list_push(out, sql_parse_json_row(elem))
+                    return out
+                depth = depth - 1
+            elif c == 44 and depth == 0:
+                elem := str_trim(substring(s, elem_start, i - elem_start))
+                if elem != "":
+                    list_push(out, sql_parse_json_row(elem))
+                elem_start = i + 1
+        i = i + 1
+    return out
+
+// Parse a flat JSON array of scalars: ["a", "b", 3] -> ["a", "b", "3"]
+fn sql_parse_json_scalars(s: string) -> vector[string]:
+    out := vector[string]()
+    n := len(s)
+    mut i := 0
+    while i < n and byte_at(s, i) != 91:
+        i = i + 1
+    if i >= n:
+        return out
+    i = i + 1
+    mut depth := 0
+    mut in_s := 0
+    mut elem_start := i
+    while i < n:
+        c := byte_at(s, i)
+        if in_s == 1:
+            if c == 92:
+                i = i + 2
+                continue
+            if c == 34:
+                in_s = 0
+        else:
+            if c == 34:
+                in_s = 1
+            elif c == 91 or c == 123:
+                depth = depth + 1
+            elif c == 93 or c == 125:
+                if depth == 0:
+                    cell := str_trim(substring(s, elem_start, i - elem_start))
+                    if cell != "":
+                        list_push(out, sql_json_cell_val(cell))
+                    return out
+                depth = depth - 1
+            elif c == 44 and depth == 0:
+                cell := str_trim(substring(s, elem_start, i - elem_start))
+                if cell != "":
+                    list_push(out, sql_json_cell_val(cell))
+                elem_start = i + 1
+        i = i + 1
+    return out

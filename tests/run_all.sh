@@ -157,4 +157,93 @@ printf "k,v\na,10\n" > "$TMP/globs/part1.csv"
 printf "k,v\nb,20\n" > "$TMP/globs/part2.csv"
 "$BIN" "SELECT SUM(v) AS tot FROM '$TMP/globs/*.csv'" -f csv -q | grep -q "^30$"
 
+echo "16) Test HTTP body read across TCP segments (>80KB POST) & PUT /table/<name> upsert"
+python3 - "$BIN" "$TX_DB" << 'PYEOF'
+import subprocess, time, socket, json, sys
+bin_p, db_p = sys.argv[1], sys.argv[2]
+port = 18923
+proc = subprocess.Popen([bin_p, "--serve", str(port), "--db", db_p, "-q"])
+try:
+    for _ in range(40):
+        try:
+            s0 = socket.create_connection(("127.0.0.1", port), timeout=1)
+            s0.close()
+            break
+        except Exception:
+            time.sleep(0.05)
+
+    def http_req(raw: bytes) -> str:
+        s = socket.create_connection(("127.0.0.1", port), timeout=10)
+        s.sendall(raw)
+        buf = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+        return buf.decode()
+
+    # 16a) Headers sent first, body 0.2s later (Content-Length bounded body read)
+    body = json.dumps({"sql": "SELECT id, name FROM accounts WHERE id = 3"}).encode()
+    head = b"POST /query HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n"
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.sendall(head)
+    time.sleep(0.2)
+    s.sendall(body)
+    buf = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    res = json.loads(buf.decode().split("\r\n\r\n", 1)[1])
+    assert res["ok"] is True and res["rows"][0]["name"] == "Charlie", res
+
+    # 16b) >80KB body split across 4 TCP segments
+    big_sql = "SELECT id, name FROM accounts ORDER BY id ASC -- " + "x" * 100000
+    big_body = json.dumps({"sql": big_sql}).encode()
+    assert len(big_body) > 80000
+    big_head = b"POST /query HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " + str(len(big_body)).encode() + b"\r\n\r\n"
+    s = socket.create_connection(("127.0.0.1", port), timeout=15)
+    s.sendall(big_head[:40])
+    time.sleep(0.05)
+    s.sendall(big_head[40:])
+    time.sleep(0.05)
+    third = len(big_body) // 3
+    s.sendall(big_body[:third])
+    time.sleep(0.05)
+    s.sendall(big_body[third:])
+    buf = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    res = json.loads(buf.decode().split("\r\n\r\n", 1)[1])
+    assert res["ok"] is True and len(res["rows"]) == 3, res
+
+    # 16c) PUT /table/<name>: 3 inserts, then PK-replace + append
+    subprocess.run([bin_p, "--db", db_p, "CREATE TABLE upsert_t (id INT PRIMARY KEY, name TEXT, bal INT)"], capture_output=True)
+    put_body = json.dumps({"rows": [[1, "Alice", 10], [2, "Bob", 20], [3, "Cathy", 30]]}).encode()
+    put_head = b"PUT /table/upsert_t HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " + str(len(put_body)).encode() + b"\r\n\r\n"
+    res = json.loads(http_req(put_head + put_body).split("\r\n\r\n", 1)[1])
+    assert res["ok"] is True and res["affected"] == 3, res
+    put_body2 = json.dumps({"rows": [[2, "Bobby", 25], [4, "Dolly", 40]]}).encode()
+    put_head2 = b"PUT /table/upsert_t HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " + str(len(put_body2)).encode() + b"\r\n\r\n"
+    res = json.loads(http_req(put_head2 + put_body2).split("\r\n\r\n", 1)[1])
+    assert res["ok"] is True and res["affected"] == 2, res
+finally:
+    proc.terminate()
+    proc.wait(timeout=3)
+PYEOF
+
+echo "17) Verify PUT upsert results & --json-pretty indented JSON output"
+"$BIN" --db "$TX_DB" "SELECT id, name, bal FROM upsert_t ORDER BY id ASC" -f csv -q | grep -q "2,Bobby,25"
+"$BIN" --db "$TX_DB" "SELECT COUNT(*) FROM upsert_t" -f csv -q | grep -q "^4$"
+"$BIN" "SELECT city, price FROM $ROOT/examples/orders.csv WHERE id = 101" -f json --json-pretty -q | grep -q '^    "city": "Delhi"'
+"$BIN" "SELECT city, price FROM $ROOT/examples/orders.csv WHERE id = 101" -f json -q | grep -q '"city":"Delhi"'
+
 echo "ALL CLUSTER-SQL TESTS PASSED!"

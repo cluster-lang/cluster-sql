@@ -136,8 +136,7 @@ fn sql_tokenize(sql: string) -> vector[SqlTok]:
                     continue
                 strbuf_push_char(sb, ch)
                 i = i + 1
-            list_push(toks, SqlTok(kind=2, text=strbuf_finish(sb)))
-            strbuf_free(sb)
+            list_push(toks, SqlTok(kind=2, text=strbuf_take(sb)))
             continue
         // Backtick quoted identifier/file path
         if c == 96:

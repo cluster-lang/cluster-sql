@@ -17,9 +17,7 @@ fn fmt_json_escape(s: string) -> string:
         elif c == 9: strbuf_push(sb, "\\t")
         else: strbuf_push_char(sb, c)
         i = i + 1
-    out := strbuf_finish(sb)
-    strbuf_free(sb)
-    return out
+    return strbuf_take(sb)
 
 fn fmt_csv_cell(s: string, delim: int) -> string:
     mut need_q := 0
@@ -43,9 +41,7 @@ fn fmt_csv_cell(s: string, delim: int) -> string:
             strbuf_push_char(sb, c)
         i = i + 1
     strbuf_push_char(sb, 34)
-    out := strbuf_finish(sb)
-    strbuf_free(sb)
-    return out
+    return strbuf_take(sb)
 
 fn fmt_pad_right(s: string, width: int) -> string:
     mut out := s
@@ -53,7 +49,7 @@ fn fmt_pad_right(s: string, width: int) -> string:
         out = out + " "
     return out
 
-fn fmt_render_table(t: TableData, format: string) -> string:
+fn fmt_render_table(t: TableData, format: string, json_pretty: int) -> string:
     ncols := list_size(t.cols)
     nrows := list_size(t.rows)
     if ncols == 0:
@@ -84,19 +80,36 @@ fn fmt_render_table(t: TableData, format: string) -> string:
         mut r := 0
         while r < nrows:
             row := t.rows[(r)]
-            if format == "json": strbuf_push(sb, "  ")
-            strbuf_push_char(sb, 123)
-            mut c := 0
-            while c < ncols:
-                if c > 0: strbuf_push_char(sb, 44)
-                strbuf_push(sb, "\"" + fmt_json_escape(t.cols[(c)]) + "\":")
-                v := row[(c)]
-                if sql_is_numeric(v) == 1:
-                    strbuf_push(sb, str_trim(v))
-                else:
-                    strbuf_push(sb, "\"" + fmt_json_escape(v) + "\"")
-                c = c + 1
-            strbuf_push_char(sb, 125)
+            if format == "json" and json_pretty == 1:
+                // Indented: one key per line, 4-space key indent
+                strbuf_push(sb, "  {\n")
+                mut c := 0
+                while c < ncols:
+                    strbuf_push(sb, "    \"" + fmt_json_escape(t.cols[(c)]) + "\": ")
+                    v := row[(c)]
+                    if sql_is_numeric(v) == 1:
+                        strbuf_push(sb, str_trim(v))
+                    else:
+                        strbuf_push(sb, "\"" + fmt_json_escape(v) + "\"")
+                    if c + 1 < ncols:
+                        strbuf_push_char(sb, 44)
+                    strbuf_push_char(sb, 10)
+                    c = c + 1
+                strbuf_push(sb, "  }")
+            else:
+                if format == "json": strbuf_push(sb, "  ")
+                strbuf_push_char(sb, 123)
+                mut c := 0
+                while c < ncols:
+                    if c > 0: strbuf_push_char(sb, 44)
+                    strbuf_push(sb, "\"" + fmt_json_escape(t.cols[(c)]) + "\":")
+                    v := row[(c)]
+                    if sql_is_numeric(v) == 1:
+                        strbuf_push(sb, str_trim(v))
+                    else:
+                        strbuf_push(sb, "\"" + fmt_json_escape(v) + "\"")
+                    c = c + 1
+                strbuf_push_char(sb, 125)
             if format == "json" and r + 1 < nrows:
                 strbuf_push_char(sb, 44)
             strbuf_push_char(sb, 10)
@@ -174,6 +187,4 @@ fn fmt_render_table(t: TableData, format: string) -> string:
             r = r + 1
         strbuf_push(sb, border + "\n")
 
-    out := strbuf_finish(sb)
-    strbuf_free(sb)
-    return out
+    return strbuf_take(sb)
